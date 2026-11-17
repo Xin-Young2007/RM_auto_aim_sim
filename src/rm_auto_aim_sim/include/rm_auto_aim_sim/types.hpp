@@ -38,6 +38,10 @@ struct StateFrame {
   std::array<std::uint64_t, 4> plate_hits{};
   std::array<std::uint64_t, 3> outpost_plate_hits{};
   double hit_rate = 0;
+  // Live state of the two target modules (UI "Enabled" checkboxes). Published so the
+  // auto-aim pipeline can follow the scene instead of needing a YAML edit and restart.
+  bool armor_enabled = true;
+  bool outpost_enabled = false;
   ControlMode mode = ControlMode::kManual;
   Pose base, yaw_link, pitch_link, camera_link, optical, muzzle;
 };

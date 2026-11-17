@@ -397,6 +397,9 @@ StateFrame Engine::State(const mjData* source) const {
   frame.outpost_plate_hits = pool_->OutpostPlateHits();
   frame.statistics_epoch = pool_->StatisticsEpoch();
   frame.hit_rate = frame.statistics_shots ? double(frame.armor_hits) / frame.statistics_shots : 0;
+  // Module switches, so the bridge can publish them for the auto-aim pipeline.
+  frame.armor_enabled = target_ && target_->Enabled();
+  frame.outpost_enabled = outpost_ && outpost_->Enabled();
   frame.base = BodyPose(source, base_id_);
   frame.yaw_link = BodyPose(source, yaw_id_);
   frame.pitch_link = BodyPose(source, pitch_id_);

@@ -80,6 +80,10 @@ struct RosBridge::Impl {
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr pitch, yaw, camera_fps, hit_rate;
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr shot_count, hit_count;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr hit_event, statistics;
+  // Latched module switches: a late-joining vision node still learns the current scene.
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr armor_enabled, outpost_enabled;
+  bool enable_state_sent = false;
+  bool last_armor_enabled = false, last_outpost_enabled = false;
   rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock;
   rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr tf, tf_static;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr pitch_command, yaw_command;
@@ -112,6 +116,13 @@ RosBridge::RosBridge(int argc, char** argv, Config& config) {
   impl_->hit_count = node->create_publisher<std_msgs::msg::UInt64>(config.topic_hit_count, 10);
   impl_->hit_rate = node->create_publisher<std_msgs::msg::Float64>(config.topic_hit_rate, 10);
   impl_->statistics = node->create_publisher<std_msgs::msg::String>(config.topic_statistics, 10);
+  // Transient-local so a vision stack started after the simulator still receives the
+  // current module switches. Only changes are published, not once per physics step.
+  const auto latched_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+  impl_->armor_enabled =
+      node->create_publisher<std_msgs::msg::Bool>("/sim/armor_enabled", latched_qos);
+  impl_->outpost_enabled =
+      node->create_publisher<std_msgs::msg::Bool>("/sim/outpost_enabled", latched_qos);
   const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(2);
   impl_->image = node->create_publisher<sensor_msgs::msg::Image>(config.topic_image, sensor_qos);
   impl_->camera_info =
@@ -198,6 +209,20 @@ void RosBridge::PublishState(const StateFrame& state, const std::vector<HitEvent
   impl_->shot_count->publish(shots);
   shots.data = state.armor_hits;
   impl_->hit_count->publish(shots);
+  // Publish the module switches whenever they change (plus once at startup).
+  if (!impl_->enable_state_sent || state.armor_enabled != impl_->last_armor_enabled) {
+    std_msgs::msg::Bool enabled;
+    enabled.data = state.armor_enabled;
+    impl_->armor_enabled->publish(enabled);
+    impl_->last_armor_enabled = state.armor_enabled;
+  }
+  if (!impl_->enable_state_sent || state.outpost_enabled != impl_->last_outpost_enabled) {
+    std_msgs::msg::Bool enabled;
+    enabled.data = state.outpost_enabled;
+    impl_->outpost_enabled->publish(enabled);
+    impl_->last_outpost_enabled = state.outpost_enabled;
+  }
+  impl_->enable_state_sent = true;
   angle.data = state.hit_rate;
   impl_->hit_rate->publish(angle);
   std::ostringstream totals;
