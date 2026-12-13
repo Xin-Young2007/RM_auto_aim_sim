@@ -68,7 +68,7 @@ rm_auto_aim_sim:
     outpost_h2: 1.216              # UI: Height 1 [m]；1 号板中心距基准地面高度 [0.08,5] m。
     outpost_h3: 1.318              # UI: Height 2 [m]；2 号板中心距基准地面高度 [0.08,5] m。
     outpost_plane_angle_deg: 75.0  # UI: Plane / floor [deg]；数字面与水平地面夹角 [30,90] 度，法线朝外且向下；75 对应下倾 15 度。
-    outpost_angular_speed: 2.513274123     # UI: Speed + Direction；带符号角速度 [-30,30] rad/s；从上往下看，正=逆时针，负=顺时针，0 静止。
+    outpost_angular_speed: 2.513274122871834  # UI: Speed + Direction；带符号角速度 [-30,30] rad/s；从上往下看，正=逆时针，负=顺时针，0 静止。
     outpost_initial_angle: 0.0     # UI: Heading [rad]；0 号板初始径向角 rad，1/2 号依次 +120/+240 度。
     outpost_color: "red"           # UI: Color；red 或 blue；独立于 armor 灯条颜色。
     outpost_light_whiteness: 0.06  # UI: LED white mix；灯条混白比例 [0,1]，独立于 armor。
