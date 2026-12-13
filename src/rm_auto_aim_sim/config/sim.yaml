@@ -73,7 +73,22 @@ rm_auto_aim_sim:
     outpost_color: "red"           # UI: Color；red 或 blue；独立于 armor 灯条颜色。
     outpost_light_whiteness: 0.06  # UI: LED white mix；灯条混白比例 [0,1]，独立于 armor。
 
-    # ── 6. 物理、状态发布与手动/自动控制 ──────────────────────────
+
+    # ── 6. 能量机关 POWER RUNE（五臂，72° 等分，靶心半径 700 mm）────────────
+    rune_enabled: false           # UI: Enabled；启动初始状态，运行中可在 RUNE 面板实时勾选切换。
+    rune_x: -1.0                   # UI: Center XYZ [m]；符心世界坐标 X（云台在 -5，即前方 4 m）。
+    rune_y: 0.0                    # 符心世界坐标 Y。
+    rune_z: 2.6                    # UI: Height [m]；符心离地高度。
+    rune_heading: 0.0              # UI: Heading [rad]；符面朝向，0 = 正对初始相机，范围 ±pi。
+    rune_size: "small"             # UI: Size；small（小符，匀速）/ big（大符，正弦变速）。
+    rune_angular_speed: 1.0471975512   # UI: Speed [rad/s]；小符恒速（pi/3 ≈ 1.047），方向由符号决定。
+    rune_initial_angle: 0.0        # 0 号靶初始径向角 [rad]。
+    rune_color: "blue"             # UI: Color；red / blue。
+    rune_light_whiteness: 0.06     # UI: LED white mix；灯带向白色混合比例 [0,1]。
+    rune_big_amplitude: 1.0        # 大符正弦幅值 a ∈ [0.780, 1.045]；b = 2.090 - a。
+    rune_big_frequency: 2.0        # 大符正弦角频率 omega ∈ [1.884, 2.000]。
+
+    # ── 7. 物理、状态发布与手动/自动控制 ──────────────────────────
     physics_timestep: 0.0005       # 物理步长 (0,0.001] s；当前值对应 2000 Hz。
     state_hz: 150.0                # 状态、TF、/clock 发布目标频率 Hz；>0 且不超过物理频率。
     manual_translation_speed: 2.0  # WASD/QE 底座平移速度 >0 m/s。

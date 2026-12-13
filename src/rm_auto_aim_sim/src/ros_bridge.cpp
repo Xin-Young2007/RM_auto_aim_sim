@@ -81,9 +81,9 @@ struct RosBridge::Impl {
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr shot_count, hit_count;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr hit_event, statistics;
   // Latched module switches: a late-joining vision node still learns the current scene.
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr armor_enabled, outpost_enabled;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr armor_enabled, outpost_enabled, rune_enabled;
   bool enable_state_sent = false;
-  bool last_armor_enabled = false, last_outpost_enabled = false;
+  bool last_armor_enabled = false, last_outpost_enabled = false, last_rune_enabled = false;
   rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock;
   rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr tf, tf_static;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr pitch_command, yaw_command;
@@ -123,6 +123,8 @@ RosBridge::RosBridge(int argc, char** argv, Config& config) {
       node->create_publisher<std_msgs::msg::Bool>("/sim/armor_enabled", latched_qos);
   impl_->outpost_enabled =
       node->create_publisher<std_msgs::msg::Bool>("/sim/outpost_enabled", latched_qos);
+  impl_->rune_enabled =
+      node->create_publisher<std_msgs::msg::Bool>("/sim/rune_enabled", latched_qos);
   const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(2);
   impl_->image = node->create_publisher<sensor_msgs::msg::Image>(config.topic_image, sensor_qos);
   impl_->camera_info =
@@ -221,6 +223,12 @@ void RosBridge::PublishState(const StateFrame& state, const std::vector<HitEvent
     enabled.data = state.outpost_enabled;
     impl_->outpost_enabled->publish(enabled);
     impl_->last_outpost_enabled = state.outpost_enabled;
+  }
+  if (!impl_->enable_state_sent || state.rune_enabled != impl_->last_rune_enabled) {
+    std_msgs::msg::Bool enabled;
+    enabled.data = state.rune_enabled;
+    impl_->rune_enabled->publish(enabled);
+    impl_->last_rune_enabled = state.rune_enabled;
   }
   impl_->enable_state_sent = true;
   angle.data = state.hit_rate;

@@ -42,6 +42,7 @@ struct StateFrame {
   // auto-aim pipeline can follow the scene instead of needing a YAML edit and restart.
   bool armor_enabled = true;
   bool outpost_enabled = false;
+  bool rune_enabled = false;
   ControlMode mode = ControlMode::kManual;
   Pose base, yaw_link, pitch_link, camera_link, optical, muzzle;
 };
