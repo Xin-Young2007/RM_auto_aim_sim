@@ -64,6 +64,7 @@ class RuneTarget {
   mjModel* model_;
   RuneSettings settings_, initial_;
   int center_mocap_, qpos_, dof_, material_;
+  std::array<int, 5> bodies_{};
 };
 
 }  // namespace rm_auto_aim_sim

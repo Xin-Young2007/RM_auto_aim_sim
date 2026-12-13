@@ -25,8 +25,8 @@ RuneTarget::RuneTarget(const Config& config, mjModel* model) : model_(model) {
   qpos_ = model->jnt_qposadr[joint];
   dof_ = model->jnt_dofadr[joint];
   material_ = Id(model, mjOBJ_MATERIAL, "rune_glow");
-  // 五臂是整体 mesh（来自 Rust 模拟器的 POWER.glb），没有单独的 rune_N body；
-  // 五个碰撞体直接写在 rune.xml 里，由 XML 决定位置。
+  for (int i = 0; i < plate_count_; ++i)
+    bodies_[i] = Id(model, mjOBJ_BODY, "rune_" + std::to_string(i));
 
   settings_.center = {config.rune_x, config.rune_y, config.rune_z};
   settings_.heading = config.rune_heading;
@@ -71,6 +71,17 @@ void RuneTarget::Configure(const RuneSettings& value, mjData* data) {
   if (settings_.big) {
     settings_.a = std::clamp(value.a, 0.780, 1.045);
     settings_.omega = std::clamp(value.omega, 1.884, 2.000);
+  }
+
+  // 五臂位置是固定的（半径 0.7 m、72° 等分），这里只需保证与 XML 一致。
+  for (int i = 0; i < plate_count_; ++i) {
+    const double phase = i * 2 * mjPI / plate_count_;
+    auto* pos = model_->body_pos + 3 * bodies_[i];
+    pos[0] = 0.7 * std::cos(phase);
+    pos[1] = 0.7 * std::sin(phase);
+    pos[2] = 0;
+    const mjtNum quat[4] = {1, 0, 0, 0};
+    std::copy(quat, quat + 4, model_->body_quat + 4 * bodies_[i]);
   }
 
   ApplyLampMaterial();

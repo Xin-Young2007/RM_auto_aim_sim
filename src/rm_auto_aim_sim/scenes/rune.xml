@@ -2,25 +2,30 @@
   <!--
     能量机关（Power Rune）
 
-    发光靶面图案来自 Rust 模拟器 at_vision_simulator 的 POWER.glb：
-      ring_glow.obj  ← FACE_1_TARGET_1_ACTIVE 的发光材质部分（7630 顶点，
-                       三条 20 mm 宽同心环带 + 中心 R 标识，Φ296，已居中）
-      plate_dark.obj ← FACE_1_TARGET_1_DISABLED 的黑色靶面底板（1081 顶点，Φ300）
+    几何依据 RMUC 规则 / 参考实现 docs/power_rune.md：
+      五臂等分、间隔 72°，靶心旋转半径 700 mm
+      圆靶实物直径 308 mm，初始有效检测直径 300 mm，中心 R 标识直径 106 mm
+      待击打图案：三条 20 mm 宽同心环带（半径 15-35 / 55-75 / 115-135 mm）
+      符心离地高度默认 2.6 m，符面朝向由 heading 控制
 
-    臂和靶座用手绘几何（原模型的五臂是立体零件库，需要 Rust 侧运行时组装，
-    直接搬过来朝向和位置都不对；手绘臂 + 原模型的靶面图案是最稳的组合）。
+    坐标约定：
+      rune_center 是 mocap body，默认 quat 让局部 +Z 指向世界 -X，
+      即符面法线朝初始相机（相机在原点、看向 +X）。
+      C++ 侧会按 heading 覆盖 mocap_quat = Rz(heading) * Ry(-90deg)。
+      局部 XY 平面就是符面，五块靶在这个平面内绕局部 Z 轴旋转。
 
-    几何依据 RMUC 规则 / docs/power_rune.md：
-      五臂等分 72°，靶心旋转半径 700 mm，圆靶 Φ308，有效检测 Φ300，
-      三圈环带 15-35 / 55-75 / 115-135 mm，符心离地 2.6 m。
-
-    坐标约定：符面在局部 XY 平面，法线沿局部 +Z；
-    rune_center 的默认 quat 把 +Z 转到世界 -X（正对初始相机）。
-    C++ 侧按 heading 覆盖 mocap_quat = Rz(heading) * Ry(-90deg)。
+    MuJoCo 没有圆环（annulus）原语，这里用「层叠圆盘」实现同心环带：
+    先放大的发光盘，再用更小的深色盘盖住内侧，露出的部分正好是一条环带。
+    从 +Z 方向看：
+      r 0.115~0.154  外环（发光）
+      r 0.075~0.115  深色间隙
+      r 0.055~0.075  中环（发光）
+      r 0.035~0.055  深色间隙
+      r 0.015~0.035  内环（发光）
+      r 0.010~0.015  深色间隙
+      r < 0.010      中心 R 标识区（发光）
   -->
   <asset>
-    <mesh name="rune_ring_mesh" file="rune_mesh/ring_glow.obj" scale="1 1 0.15" />
-    <mesh name="rune_plate_mesh" file="rune_mesh/plate_dark.obj" scale="1 1 0.15" />
     <material name="rune_black" rgba="0.05 0.05 0.05 1" specular="0.25" />
     <material name="rune_glow" rgba="1 0.03 0.02 1" emission="1" specular="0" />
   </asset>
@@ -33,15 +38,32 @@
         <!-- ===== 第 0 臂（0°）===== -->
         <body name="rune_0" pos="0.7 0 0">
           <inertial pos="0 0 0" mass=".2" diaginertia=".001 .001 .001" />
-          <geom name="rune_0_arm" type="box" size="0.35 0.045 0.012" pos="-0.35 0 -0.020"
+          <!-- 连接臂：从中心轮毂伸到靶座（宽度 90 mm、厚 24 mm）-->
+          <geom name="rune_0_arm" type="box" size="0.35 0.045 0.012" pos="-0.350000 -0.000000 -0.020"
+                quat="1.000000 0 0 0.000000" material="rune_black" contype="0" conaffinity="0" group="2" />
+          <!-- 靶座：方形底座，圆靶嵌在上面 -->
+          <geom name="rune_0_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.008"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_0_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.010"
+          <!-- 靶座四角加强肋（视觉，与图二的方形框对应）-->
+          <geom name="rune_0_seat_rim" type="box" size="0.173 0.173 0.004" pos="0 0 -0.014"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_0_plate" type="mesh" mesh="rune_plate_mesh" pos="0 0 0"
+          <geom name="rune_0_plate" type="cylinder" size="0.154 0.003" pos="0 0 0"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_0_ring" type="mesh" mesh="rune_ring_mesh" pos="0 0 0.012"
+          <geom name="rune_0_ring_outer" type="cylinder" size="0.135 0.0006" pos="0 0 0.006"
                 material="rune_glow" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_hitbox_0" type="cylinder" size="0.150 0.010" pos="0 0 0"
+          <geom name="rune_0_gap_outer" type="cylinder" size="0.115 0.0006" pos="0 0 0.0075"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_0_ring_mid" type="cylinder" size="0.075 0.0006" pos="0 0 0.009"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_0_gap_mid" type="cylinder" size="0.055 0.0006" pos="0 0 0.0105"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_0_ring_inner" type="cylinder" size="0.035 0.0006" pos="0 0 0.012"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_0_gap_inner" type="cylinder" size="0.015 0.0006" pos="0 0 0.0135"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_0_center" type="cylinder" size="0.010 0.0006" pos="0 0 0.015"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_hitbox_0" type="cylinder" size="0.150 0.004" pos="0 0 0.005"
                 contype="1" conaffinity="2" rgba="0 0 0 0" group="3"
                 solref=".002 1" friction=".3 .005 .0001" />
         </body>
@@ -49,16 +71,32 @@
         <!-- ===== 第 1 臂（72°）===== -->
         <body name="rune_1" pos="0.2163599389 0.6656367414 0">
           <inertial pos="0 0 0" mass=".2" diaginertia=".001 .001 .001" />
-          <geom name="rune_1_arm" type="box" size="0.35 0.045 0.012"
-                pos="-0.108156 -0.332818 -0.020" quat="0.809017 0 0 0.587785"
+          <!-- 连接臂：从中心轮毂伸到靶座（宽度 90 mm、厚 24 mm）-->
+          <geom name="rune_1_arm" type="box" size="0.35 0.045 0.012" pos="-0.108156 -0.332870 -0.020"
+                quat="0.809017 0 0 0.587785" material="rune_black" contype="0" conaffinity="0" group="2" />
+          <!-- 靶座：方形底座，圆靶嵌在上面 -->
+          <geom name="rune_1_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.008"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_1_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.010"
+          <!-- 靶座四角加强肋（视觉，与图二的方形框对应）-->
+          <geom name="rune_1_seat_rim" type="box" size="0.173 0.173 0.004" pos="0 0 -0.014"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_1_plate" type="mesh" mesh="rune_plate_mesh" pos="0 0 0"
+          <geom name="rune_1_plate" type="cylinder" size="0.154 0.003" pos="0 0 0"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_1_ring" type="mesh" mesh="rune_ring_mesh" pos="0 0 0.012"
+          <geom name="rune_1_ring_outer" type="cylinder" size="0.135 0.0006" pos="0 0 0.006"
                 material="rune_glow" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_hitbox_1" type="cylinder" size="0.150 0.010" pos="0 0 0"
+          <geom name="rune_1_gap_outer" type="cylinder" size="0.115 0.0006" pos="0 0 0.0075"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_1_ring_mid" type="cylinder" size="0.075 0.0006" pos="0 0 0.009"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_1_gap_mid" type="cylinder" size="0.055 0.0006" pos="0 0 0.0105"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_1_ring_inner" type="cylinder" size="0.035 0.0006" pos="0 0 0.012"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_1_gap_inner" type="cylinder" size="0.015 0.0006" pos="0 0 0.0135"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_1_center" type="cylinder" size="0.010 0.0006" pos="0 0 0.015"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_hitbox_1" type="cylinder" size="0.150 0.004" pos="0 0 0.005"
                 contype="1" conaffinity="2" rgba="0 0 0 0" group="3"
                 solref=".002 1" friction=".3 .005 .0001" />
         </body>
@@ -66,16 +104,32 @@
         <!-- ===== 第 2 臂（144°）===== -->
         <body name="rune_2" pos="-0.5658888918 0.4125125517 0">
           <inertial pos="0 0 0" mass=".2" diaginertia=".001 .001 .001" />
-          <geom name="rune_2_arm" type="box" size="0.35 0.045 0.012"
-                pos="0.282944 -0.206256 -0.020" quat="0.309017 0 0 0.951057"
+          <!-- 连接臂：从中心轮毂伸到靶座（宽度 90 mm、厚 24 mm）-->
+          <geom name="rune_2_arm" type="box" size="0.35 0.045 0.012" pos="0.283156 -0.205725 -0.020"
+                quat="0.309017 0 0 0.951057" material="rune_black" contype="0" conaffinity="0" group="2" />
+          <!-- 靶座：方形底座，圆靶嵌在上面 -->
+          <geom name="rune_2_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.008"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_2_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.010"
+          <!-- 靶座四角加强肋（视觉，与图二的方形框对应）-->
+          <geom name="rune_2_seat_rim" type="box" size="0.173 0.173 0.004" pos="0 0 -0.014"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_2_plate" type="mesh" mesh="rune_plate_mesh" pos="0 0 0"
+          <geom name="rune_2_plate" type="cylinder" size="0.154 0.003" pos="0 0 0"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_2_ring" type="mesh" mesh="rune_ring_mesh" pos="0 0 0.012"
+          <geom name="rune_2_ring_outer" type="cylinder" size="0.135 0.0006" pos="0 0 0.006"
                 material="rune_glow" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_hitbox_2" type="cylinder" size="0.150 0.010" pos="0 0 0"
+          <geom name="rune_2_gap_outer" type="cylinder" size="0.115 0.0006" pos="0 0 0.0075"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_2_ring_mid" type="cylinder" size="0.075 0.0006" pos="0 0 0.009"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_2_gap_mid" type="cylinder" size="0.055 0.0006" pos="0 0 0.0105"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_2_ring_inner" type="cylinder" size="0.035 0.0006" pos="0 0 0.012"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_2_gap_inner" type="cylinder" size="0.015 0.0006" pos="0 0 0.0135"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_2_center" type="cylinder" size="0.010 0.0006" pos="0 0 0.015"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_hitbox_2" type="cylinder" size="0.150 0.004" pos="0 0 0.005"
                 contype="1" conaffinity="2" rgba="0 0 0 0" group="3"
                 solref=".002 1" friction=".3 .005 .0001" />
         </body>
@@ -83,16 +137,32 @@
         <!-- ===== 第 3 臂（216°）===== -->
         <body name="rune_3" pos="-0.5658888918 -0.4125125517 0">
           <inertial pos="0 0 0" mass=".2" diaginertia=".001 .001 .001" />
-          <geom name="rune_3_arm" type="box" size="0.35 0.045 0.012"
-                pos="0.282944 0.206256 -0.020" quat="-0.309017 0 0 0.951057"
+          <!-- 连接臂：从中心轮毂伸到靶座（宽度 90 mm、厚 24 mm）-->
+          <geom name="rune_3_arm" type="box" size="0.35 0.045 0.012" pos="0.283156 0.205725 -0.020"
+                quat="-0.309017 0 0 0.951057" material="rune_black" contype="0" conaffinity="0" group="2" />
+          <!-- 靶座：方形底座，圆靶嵌在上面 -->
+          <geom name="rune_3_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.008"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_3_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.010"
+          <!-- 靶座四角加强肋（视觉，与图二的方形框对应）-->
+          <geom name="rune_3_seat_rim" type="box" size="0.173 0.173 0.004" pos="0 0 -0.014"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_3_plate" type="mesh" mesh="rune_plate_mesh" pos="0 0 0"
+          <geom name="rune_3_plate" type="cylinder" size="0.154 0.003" pos="0 0 0"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_3_ring" type="mesh" mesh="rune_ring_mesh" pos="0 0 0.012"
+          <geom name="rune_3_ring_outer" type="cylinder" size="0.135 0.0006" pos="0 0 0.006"
                 material="rune_glow" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_hitbox_3" type="cylinder" size="0.150 0.010" pos="0 0 0"
+          <geom name="rune_3_gap_outer" type="cylinder" size="0.115 0.0006" pos="0 0 0.0075"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_3_ring_mid" type="cylinder" size="0.075 0.0006" pos="0 0 0.009"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_3_gap_mid" type="cylinder" size="0.055 0.0006" pos="0 0 0.0105"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_3_ring_inner" type="cylinder" size="0.035 0.0006" pos="0 0 0.012"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_3_gap_inner" type="cylinder" size="0.015 0.0006" pos="0 0 0.0135"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_3_center" type="cylinder" size="0.010 0.0006" pos="0 0 0.015"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_hitbox_3" type="cylinder" size="0.150 0.004" pos="0 0 0.005"
                 contype="1" conaffinity="2" rgba="0 0 0 0" group="3"
                 solref=".002 1" friction=".3 .005 .0001" />
         </body>
@@ -100,21 +170,37 @@
         <!-- ===== 第 4 臂（288°）===== -->
         <body name="rune_4" pos="0.2163599389 -0.6656367414 0">
           <inertial pos="0 0 0" mass=".2" diaginertia=".001 .001 .001" />
-          <geom name="rune_4_arm" type="box" size="0.35 0.045 0.012"
-                pos="-0.108156 0.332818 -0.020" quat="-0.809017 0 0 0.587785"
+          <!-- 连接臂：从中心轮毂伸到靶座（宽度 90 mm、厚 24 mm）-->
+          <geom name="rune_4_arm" type="box" size="0.35 0.045 0.012" pos="-0.108156 0.332870 -0.020"
+                quat="-0.809017 0 0 0.587785" material="rune_black" contype="0" conaffinity="0" group="2" />
+          <!-- 靶座：方形底座，圆靶嵌在上面 -->
+          <geom name="rune_4_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.008"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_4_seat" type="box" size="0.168 0.168 0.010" pos="0 0 -0.010"
+          <!-- 靶座四角加强肋（视觉，与图二的方形框对应）-->
+          <geom name="rune_4_seat_rim" type="box" size="0.173 0.173 0.004" pos="0 0 -0.014"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_4_plate" type="mesh" mesh="rune_plate_mesh" pos="0 0 0"
+          <geom name="rune_4_plate" type="cylinder" size="0.154 0.003" pos="0 0 0"
                 material="rune_black" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_4_ring" type="mesh" mesh="rune_ring_mesh" pos="0 0 0.012"
+          <geom name="rune_4_ring_outer" type="cylinder" size="0.135 0.0006" pos="0 0 0.006"
                 material="rune_glow" contype="0" conaffinity="0" group="2" />
-          <geom name="rune_hitbox_4" type="cylinder" size="0.150 0.010" pos="0 0 0"
+          <geom name="rune_4_gap_outer" type="cylinder" size="0.115 0.0006" pos="0 0 0.0075"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_4_ring_mid" type="cylinder" size="0.075 0.0006" pos="0 0 0.009"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_4_gap_mid" type="cylinder" size="0.055 0.0006" pos="0 0 0.0105"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_4_ring_inner" type="cylinder" size="0.035 0.0006" pos="0 0 0.012"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_4_gap_inner" type="cylinder" size="0.015 0.0006" pos="0 0 0.0135"
+                material="rune_black" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_4_center" type="cylinder" size="0.010 0.0006" pos="0 0 0.015"
+                material="rune_glow" contype="0" conaffinity="0" group="2" />
+          <geom name="rune_hitbox_4" type="cylinder" size="0.150 0.004" pos="0 0 0.005"
                 contype="1" conaffinity="2" rgba="0 0 0 0" group="3"
                 solref=".002 1" friction=".3 .005 .0001" />
         </body>
 
-        <!-- 中心轮毂：圆盘 + 发光环 + 五个辐条 -->
+        <!-- 中心轮毂：与图二的五角星轮毂对应，简化成圆盘 + 五个辐条 -->
         <geom name="rune_hub" type="cylinder" size="0.075 0.020" pos="0 0 -0.020"
               material="rune_black" contype="0" conaffinity="0" group="2" />
         <geom name="rune_hub_ring" type="cylinder" size="0.095 0.008" pos="0 0 -0.030"
