@@ -23,15 +23,11 @@ int mode_ui = 0, view_ui = 0, direction_ui = 0, plots_ui = 1;
 int control_section = -1, target_section = -1, camera_section = -1, stats_section = -1;
 int performance_section = -1, performance_plots_ui = 0;
 TargetSettings target_ui, outpost_ui;
-RuneSettings rune_ui;
 // Runtime module switches (checkboxes at the bottom of the ARMOR / OUTPOST panels).
-int target_enabled_ui = 1, outpost_enabled_ui = 0, rune_enabled_ui = 0;
+int target_enabled_ui = 1, outpost_enabled_ui = 0;
 constexpr int kTargetEnabledItem = 13;   // item index of "Enabled" inside ARMOR
 constexpr int kOutpostEnabledItem = 13;  // item index of "Enabled" inside OUTPOST
-constexpr int kRuneEnabledItem = 10;     // item index of "Enabled" inside POWER RUNE
 int outpost_section = -1, outpost_direction_ui = 0, yaw_continuous_ui = 1;
-int rune_section = -1, rune_size_ui = 0, rune_direction_ui = 0, rune_color_ui = 1;
-double rune_speed_ui = 1.0471975512, rune_heading_ui = 0, rune_white_ui = 0.06;
 double outpost_speed_ui = 0, outpost_diameter_ui = .55, outpost_plane_ui = 75;
 double armor_tilt_ui = 15;
 CameraIntrinsics camera_ui{};
@@ -176,16 +172,8 @@ void AddViewerMenu(mujoco::Simulate* sim) {
     mjv_defaultFreeCamera(engine->Model(), &saved_free_camera);
   if (engine->Target()) target_ui = engine->Target()->Settings();
   if (engine->Outpost()) outpost_ui = engine->Outpost()->Settings();
-  if (engine->Rune()) rune_ui = engine->Rune()->Settings();
   target_enabled_ui = engine->Target() && engine->Target()->Enabled() ? 1 : 0;
   outpost_enabled_ui = engine->Outpost() && engine->Outpost()->Enabled() ? 1 : 0;
-  rune_enabled_ui = engine->Rune() && engine->Rune()->Enabled() ? 1 : 0;
-  rune_size_ui = rune_ui.big ? 1 : 0;
-  rune_speed_ui = std::abs(rune_ui.angular_speed);
-  rune_direction_ui = rune_ui.angular_speed < 0 ? 1 : 0;
-  rune_heading_ui = rune_ui.heading;
-  rune_color_ui = rune_ui.color;
-  rune_white_ui = rune_ui.light_whiteness;
   outpost_diameter_ui = 2 * outpost_ui.r1;
   outpost_plane_ui = 90 + outpost_ui.tilt * 180 / mjPI;
   outpost_speed_ui = std::abs(outpost_ui.angular_speed);
@@ -232,10 +220,9 @@ void AddViewerMenu(mujoco::Simulate* sim) {
   control_section = 0;
   target_section = 1;
   outpost_section = 2;
-  rune_section = 3;
-  camera_section = 4;
-  stats_section = 5;
-  performance_section = 6;
+  camera_section = 3;
+  stats_section = 4;
+  performance_section = 5;
   mjuiDef definition[] = {
       {mjITEM_SECTION, "AUTO AIM LAB", 1},
       {mjITEM_SELECT, "Control mode", 1, &mode_ui, "MANUAL\nAUTO (ROS2)"},
@@ -273,17 +260,6 @@ void AddViewerMenu(mujoco::Simulate* sim) {
       {mjITEM_EDITNUM, "Heading [rad]", 1, &outpost_ui.angle, "1"},
       {mjITEM_STATIC, "Geometry", 1, nullptr, "120 deg spacing\nPlate centre heights\nNormal faces out/down"},
       {mjITEM_CHECKINT, "Enabled", 1, &outpost_enabled_ui},
-      {mjITEM_SECTION, "POWER RUNE (5 ARMS)", 1},
-      {mjITEM_EDITNUM, "Center XYZ [m]", 1, rune_ui.center.data(), "3"},
-      {mjITEM_SELECT, "Size", 1, &rune_size_ui, "Small (const)\nBig (sine)"},
-      {mjITEM_SLIDERNUM, "Speed [rad/s]", 1, &rune_speed_ui, "0 30"},
-      {mjITEM_SELECT, "Direction", 1, &rune_direction_ui, "CCW (+Z)\nCW (-Z)"},
-      {mjITEM_EDITNUM, "Heading [rad]", 1, &rune_heading_ui, "1"},
-      {mjITEM_SELECT, "Color", 1, &rune_color_ui, "Red\nBlue"},
-      {mjITEM_SLIDERNUM, "LED white mix", 1, &rune_white_ui, "0 1"},
-      {mjITEM_BUTTON, "Reset heading", 1},
-      {mjITEM_STATIC, "Geometry", 1, nullptr, "5 arms, 72 deg spacing\nRadius 700 mm, plate 308 mm\n3 rings 15-35 / 55-75 / 115-135 mm"},
-      {mjITEM_CHECKINT, "Enabled", 1, &rune_enabled_ui},
       {mjITEM_SECTION, "CAMERA / LIGHT", 0},
       {mjITEM_EDITNUM, "fx / fy [px]", 1, &camera_ui.fx, "2 1 100000 1 100000"},
       {mjITEM_EDITNUM, "cx / cy [px]", 1, &camera_ui.cx, "2"},
@@ -318,10 +294,9 @@ void AddViewerMenu(mujoco::Simulate* sim) {
   mjui_add(&sim->ui1, definition);
   // Both modules are compiled in and toggled live from their panels. Only a scene that
   // does not contain the corresponding bodies has nothing to control, so grey it out.
-  for (int section : {target_section, outpost_section, rune_section}) {
+  for (int section : {target_section, outpost_section}) {
     if ((section == target_section && engine->Target()) ||
-        (section == outpost_section && engine->Outpost()) ||
-        (section == rune_section && engine->Rune())) continue;
+        (section == outpost_section && engine->Outpost())) continue;
     auto& group = sim->ui1.sect[section];
     for (int i = 0; i < group.nitem; ++i) group.item[i].state = 0;
   }
@@ -364,16 +339,6 @@ bool HandleViewerMenu(mujoco::Simulate* sim, const mjuiItem* item) {
       outpost_ui.tilt = (outpost_plane_ui - 90) * mjPI / 180;
       outpost_ui.angular_speed = outpost_direction_ui ? -outpost_speed_ui : outpost_speed_ui;
       engine->Outpost()->Configure(outpost_ui, engine->Data());
-    } else if (item->sectionid == rune_section && engine->Rune()) {
-      if (item->itemid == kRuneEnabledItem)
-        engine->Rune()->SetEnabled(rune_enabled_ui != 0, engine->Data());
-      if (item->itemid == 8) rune_heading_ui = 0;   // Reset heading
-      rune_ui.big = rune_size_ui != 0;
-      rune_ui.angular_speed = rune_direction_ui ? -rune_speed_ui : rune_speed_ui;
-      rune_ui.heading = rune_heading_ui;
-      rune_ui.color = rune_color_ui;
-      rune_ui.light_whiteness = rune_white_ui;
-      engine->Rune()->Configure(rune_ui, engine->Data());
     } else if (item->sectionid == camera_section) {
       if (item->itemid == 2) {
         engine->SetIntrinsics(camera_ui);

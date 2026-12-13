@@ -117,19 +117,3 @@ AIM_PARAMETER(double, outpost_angular_speed, 0.0)
 AIM_PARAMETER(double, outpost_initial_angle, 0.0)
 AIM_PARAMETER(std::string, outpost_color, "red")
 AIM_PARAMETER(double, outpost_light_whiteness, 0.06)
-
-// 能量机关（Power Rune）：五臂等分 72°、靶心旋转半径 700 mm、圆靶 Φ308。
-// 小符匀速 pi/3 rad/s；大符角速度 a*sin(omega*t)+b（b = 2.090 - a）。
-// rune_x/y/z 是符心世界坐标，rune_heading 是符面朝向（0 = 正对初始相机）。
-AIM_PARAMETER(bool, rune_enabled, false)
-AIM_PARAMETER(double, rune_x, -1.0)
-AIM_PARAMETER(double, rune_y, 0.0)
-AIM_PARAMETER(double, rune_z, 2.6)
-AIM_PARAMETER(double, rune_heading, 0.0)
-AIM_PARAMETER(std::string, rune_size, "small")
-AIM_PARAMETER(double, rune_angular_speed, 1.0471975511965976)
-AIM_PARAMETER(double, rune_initial_angle, 0.0)
-AIM_PARAMETER(std::string, rune_color, "blue")
-AIM_PARAMETER(double, rune_light_whiteness, 0.06)
-AIM_PARAMETER(double, rune_big_amplitude, 1.0)
-AIM_PARAMETER(double, rune_big_frequency, 2.0)

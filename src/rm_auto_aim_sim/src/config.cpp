@@ -130,17 +130,6 @@ void Config::Validate() const {
               (outpost_color == "red" || outpost_color == "blue") &&
               std::isfinite(outpost_light_whiteness) && outpost_light_whiteness >= 0 &&
               outpost_light_whiteness <= 1, "Outpost parameters invalid");
-  require(std::isfinite(rune_x) && std::isfinite(rune_y) && std::isfinite(rune_z) &&
-              std::isfinite(rune_heading) && std::abs(rune_heading) <= M_PI + 1e-9 &&
-              (rune_size == "small" || rune_size == "big") &&
-              std::isfinite(rune_angular_speed) && std::abs(rune_angular_speed) <= 30 &&
-              std::isfinite(rune_initial_angle) &&
-              (rune_color == "red" || rune_color == "blue") &&
-              std::isfinite(rune_light_whiteness) && rune_light_whiteness >= 0 &&
-              rune_light_whiteness <= 1 && std::isfinite(rune_big_amplitude) &&
-              rune_big_amplitude >= 0.5 && rune_big_amplitude <= 1.5 &&
-              std::isfinite(rune_big_frequency) && rune_big_frequency >= 0.5 &&
-              rune_big_frequency <= 4.0, "Rune parameters invalid");
   std::set<std::string> frames;
   for (const auto& frame : {frame_world, frame_base, frame_yaw, frame_pitch, frame_camera,
                             frame_camera_optical, frame_muzzle}) {
