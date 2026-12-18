@@ -1,9 +1,17 @@
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "rm_auto_aim_sim/camera_renderer.hpp"
 #include "rm_auto_aim_sim/engine.hpp"
@@ -368,6 +376,929 @@ extern "C" int RunShaderRenderProbe(const char* config_path, const char* output_
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "SHADER RENDER FAIL: " << error.what() << '\n';
+    return 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Power Rune (RMUC 2027 section 5.6.3) state captures.
+//
+// Drives the public RuneTarget API (Trigger / HandleContact, with Engine::Step for the
+// 2000 Hz clocks) through every rule state and captures the real C++ CameraRenderer
+// output (HDR shader camera, 1280x1024, pitch-up gimbal view), a free-camera 3D view and
+// a material-visibility report in <output_dir>/rune_report.txt. This is verification
+// tooling, not a runtime path: synthetic front-side contacts mirror the HitEvents that
+// ProjectilePool delivers in tests/rune_tests.cpp and during ROS runs.
+// ---------------------------------------------------------------------------
+namespace rune_probe {
+namespace aim = rm_auto_aim_sim;
+
+constexpr double kPi = 3.14159265358979323846;
+
+bool Near(double a, double b, double tolerance = 1e-6) { return std::abs(a - b) <= tolerance; }
+
+const char* StateName(aim::RuneState state) {
+  switch (state) {
+    case aim::RuneState::kInactive: return "inactive";
+    case aim::RuneState::kActivating: return "activating";
+    case aim::RuneState::kActivated: return "activated";
+    case aim::RuneState::kFailed: return "failed";
+  }
+  return "unknown";
+}
+
+struct PixelStats {
+  std::size_t bright = 0;  // pixels with max channel >= 140
+  std::size_t glow = 0;    // bright and saturated (max - min >= 50)
+  std::size_t red = 0;     // red-dominant glow pixels
+  std::size_t blue = 0;    // blue-dominant glow pixels
+};
+
+PixelStats AnalyzePixels(const std::vector<unsigned char>& rgb) {
+  PixelStats stats;
+  for (std::size_t index = 0; index + 2 < rgb.size(); index += 3) {
+    const int r = rgb[index], g = rgb[index + 1], b = rgb[index + 2];
+    const int high = std::max(r, std::max(g, b));
+    const int low = std::min(r, std::min(g, b));
+    if (high < 140) continue;
+    ++stats.bright;
+    if (high - low < 50) continue;
+    ++stats.glow;
+    if (r > g + 35 && r > b + 35) ++stats.red;
+    else if (b > r + 35 && b > g + 35) ++stats.blue;
+  }
+  return stats;
+}
+
+void WritePpm(const std::string& path, const std::vector<unsigned char>& rgb, int width,
+              int height) {
+  std::ofstream out(path, std::ios::binary);
+  out << "P6\n" << width << ' ' << height << "\n255\n";
+  out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+  if (!out) throw std::runtime_error("Cannot write image " + path);
+}
+
+struct ArmExpect {
+  bool active = false;     // target_active (pending pattern)
+  bool activated = false;  // target_activated (outer ring / hit flash)
+  bool completed = false;  // target_completed (all five groups done)
+  bool padding = false;    // arm board outline
+  bool leg1 = false;       // V frame + hub-side solid bar
+  bool leg2 = false;       // outer dashes
+  bool leg3 = false;
+  bool arrows = false;     // LEGGING_PROGRESSING arrow flow on the highlighted arm
+  int progress = -1;       // visible progress segments 0..5; -1 = do not check
+};
+
+class RuneProbe {
+ public:
+  RuneProbe(const aim::Config& config, const std::string& directory)
+      : config_(config),
+        directory_(directory),
+        engine_(config),
+        renderer_(engine_.Model(), engine_.CameraId(), config.camera_width,
+                  config.camera_height) {
+    std::filesystem::create_directories(directory_);
+    report_.open((std::filesystem::path(directory_) / "rune_report.txt").string());
+    if (!report_) throw std::runtime_error("Cannot open rune probe report");
+  }
+
+  void Run() {
+    auto* target = rune();
+    Require(target != nullptr, "RuneTarget missing: scenes/rune.xml not included in the lab scene");
+    report_ << "Rune capture probe: " << config_.camera_width << "x" << config_.camera_height
+            << " shader=" << config_.camera_shader << " exposure=" << config_.camera_exposure
+            << " bloom=" << config_.camera_bloom
+            << " lamp_intensity=" << config_.camera_lamp_intensity
+            << " shadows=" << config_.camera_shadows << "\n";
+
+    // Pixel-count assertions assume the production dark-sky camera look (sim.yaml): with
+    // dark_sky=false the bright sky/floor itself is coloured, so only the material-map
+    // and snapshot assertions are meaningful there (e.g. from test_config.yaml).
+    const bool dark_look = config_.dark_sky;
+    report_ << "Dark-sky pixel assertions: " << (dark_look ? "on" : "skipped (bright scene)") << "\n";
+
+    // Deterministic practice setup: no auto start, CCW, blue, small first.
+    aim::RuneSettings base = target->Settings();
+    base.center = {config_.rune_x, config_.rune_y, config_.rune_z};
+    base.heading = config_.rune_heading;
+    base.auto_start = false;
+    base.big = false;
+    base.direction = 1;
+    base.color = 1;
+    base.light_whiteness = config_.rune_light_whiteness;
+    base.activated_hold = config_.rune_activated_hold;
+    base.failed_hold = config_.rune_failed_hold;
+    base.wrong_hit_fails = true;
+    base.seed = config_.rune_seed;
+    base.activation_count = 0;
+    target->Configure(base, engine_.Data());
+    AimAt(base.center);
+    Step(40);
+
+    // ---- 1. Inactive: dark mechanism, R unpowered ----
+    Record("rune_inactive");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kInactive && !snap.big && snap.color == 1 &&
+                snap.direction == 1,
+            "inactive: snapshot");
+      VerifyDark("inactive");
+      if (dark_look) Check(last_pixel_.glow <= 3, "inactive: image has coloured glow pixels");
+    }
+    // Neutral-lit 3/4 view of the dark mechanism (the dark-sky camera sees no glow at all).
+    report_ << "\n=== rune_wide_inactive (free camera) ===\n";
+    {
+      const double brightness = engine_.Brightness();
+      engine_.SetBrightness(0.90);
+      engine_.Environment().SetAlbedo(0.32);
+      engine_.Environment().SetDarkSky(false);
+      FreeCapture("rune_wide_inactive", {-1.0, 0.0, 1.50}, 5.2, 25.0, -10.0, 1280, 960, false);
+      engine_.SetBrightness(brightness);
+      engine_.Environment().SetAlbedo(config_.environment_albedo);
+      engine_.Environment().SetDarkSky(config_.dark_sky);
+    }
+
+    // ---- 2. Small rune: highlight, immediate hit feedback, gap, next group, activation ----
+    target->Trigger(engine_.Data());
+    Step(10);
+    Record("rune_small_highlight");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && !snap.big && snap.progress == 0 &&
+                snap.targets[0] >= 0 && snap.targets[1] == -1,
+            "small highlight: snapshot");
+      VerifySmallActivating("small highlight");
+      if (dark_look) Check(last_pixel_.blue > 30, "small highlight: blue glow pixels missing");
+    }
+    // Hit 1 at 60 mm -> ring 7. Capture 1 ms into the 200 ms gap: the hit arm keeps its
+    // activated lights + flash while pending-target lights are dark (contract section 5).
+    auto small_event = HitHighlighted(0.060);
+    Check(small_event.rune_hit && small_event.rune_ring == 7 &&
+              small_event.rune_outcome == "accepted",
+          "small hit 1: event");
+    Step(2);
+    Record("rune_small_hit_flash");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.blackout && snap.progress == 1 && snap.hits == 1 &&
+                snap.flash_arm == small_event.rune_index,
+            "small hit flash: snapshot");
+      VerifyBlackout("small hit flash");
+      const std::string ring = "rune_t" + std::to_string(small_event.rune_index) + "_target_activated";
+      Check(GeomRed(ring) > 0.5, "small hit flash: target_activated whiteness not boosted");
+    }
+    Step(450);  // 0.225 s: gap over, next arm highlighted, flash over
+    Record("rune_small_hit");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(!snap.blackout && snap.progress == 1 && snap.targets[0] >= 0 &&
+                snap.targets[0] != small_event.rune_index,
+            "small hit settled: snapshot");
+      VerifySmallActivating("small hit settled");
+    }
+    while (target->Snapshot(engine_.Data()).state == aim::RuneState::kActivating) {
+      const auto snap = target->Snapshot(engine_.Data());
+      Require(!snap.blackout && snap.targets[0] >= 0, "small run: expected pending arm");
+      auto event = HitHighlighted(0.030);
+      Check(event.rune_hit && event.rune_ring == 9, "small run: 30 mm -> ring 9");
+      if (target->Snapshot(engine_.Data()).state == aim::RuneState::kActivating) Step(450);
+    }
+    Record("rune_small_activated");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivated && snap.progress == 5 && snap.hits == 5,
+            "small activated: snapshot");
+      Check(Near(snap.gain_duration, 45.0) && snap.attack_percent == 0 &&
+                snap.defense_percent == 25 && snap.cooling_multiplier == 0 &&
+                snap.experience == 1200,
+            "small activated: gain");
+      Check(snap.activation_count == 0 && snap.total_activations == 1,
+            "small activated: activation counts");
+      VerifyActivated("small activated");
+    }
+
+    // ---- 3. Big rune: two targets, progress lights, secondary window, 10-hit activation ----
+    base.big = true;
+    target->Configure(base, engine_.Data());
+    target->Trigger(engine_.Data());
+    Step(10);
+    Record("rune_big_group1");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && snap.big && snap.progress == 0 &&
+                snap.display_progress == 0,
+            "big group1: snapshot");
+      VerifyBigActivating("big group1");
+    }
+    // Group 1 first hit at 20 mm -> ring 9; 1 s secondary window with a 0.15 s hit flash.
+    auto big_first = HitHighlighted(0.020);
+    Check(big_first.rune_hit && big_first.rune_ring == 9 && big_first.rune_outcome == "accepted",
+          "big g1 first hit: event");
+    Step(2);
+    Record("rune_big_secondary");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.secondary_remaining > 0.99 && snap.progress == 1 && snap.hits == 1 &&
+                snap.display_progress == 0 && snap.flash_arm == big_first.rune_index,
+            "big secondary: snapshot / flash arm");
+      VerifyBigActivating("big secondary");
+      const std::string ring = "rune_t" + std::to_string(big_first.rune_index) + "_target_activated";
+      Check(GeomVisible(ring) && GeomRed(ring) > 0.5,
+            "big secondary: flash shows boosted target_activated on hit arm");
+    }
+    Step(400);  // +0.2 s: flash over, secondary window still open (~0.8 s)
+    Record("rune_big_secondary_settled");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.flash_arm == -1 && snap.secondary_remaining > 0.75 &&
+                snap.secondary_remaining < 0.85 &&
+                snap.state == aim::RuneState::kActivating,
+            "big secondary settled: snapshot");
+      VerifyBigActivating("big secondary settled");
+      const std::string leg = "rune_t" + std::to_string(big_first.rune_index) + "_legging_1";
+      Check(GeomVisible(leg) && GeomRed(leg) < 0.2,
+            "big secondary settled: leg1 at base whiteness");
+    }
+    auto big_second = HitHighlighted(0.085);
+    Check(big_second.rune_hit && big_second.rune_ring == 5 &&
+              big_second.rune_outcome == "accepted",
+          "big g1 second hit: event");
+    Step(20);  // 10 ms into the 200 ms gap: fresh hit still flashes, pending lights dark
+    Record("rune_big_blackout");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.blackout && snap.state == aim::RuneState::kActivating && snap.progress == 1 &&
+                snap.hits == 2 && snap.display_progress == 1 &&
+                snap.flash_arm == big_second.rune_index,
+            "big blackout: snapshot");
+      VerifyBlackout("big blackout");
+    }
+    Step(430);  // past the gap -> group 2 at 1/5
+    Record("rune_big_group2");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 1 &&
+                snap.display_progress == 1,
+            "big group2: snapshot");
+      VerifyBigActivating("big group2");
+    }
+    auto g2_first = HitHighlighted(0.045);
+    Check(g2_first.rune_hit && g2_first.rune_ring == 8 && g2_first.rune_outcome == "accepted",
+          "big g2 first hit: event");
+    Step(2);
+    Record("rune_big_group2_secondary");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.progress == 2 && snap.hits == 3 && snap.display_progress == 1 &&
+                snap.secondary_remaining > 0.99 &&
+                snap.flash_arm == g2_first.rune_index,
+            "big group2 secondary: snapshot");
+      VerifyBigActivating("big group2 secondary");
+    }
+    auto g2_second = HitHighlighted(0.0);
+    Check(g2_second.rune_hit && g2_second.rune_ring == 10, "big g2 second hit: event");
+    Step(430);
+    Record("rune_big_group3");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 2 &&
+                snap.display_progress == 2,
+            "big group3: snapshot");
+      VerifyBigActivating("big group3");
+    }
+    auto g3_first = HitHighlighted(0.0);
+    Check(g3_first.rune_hit && g3_first.rune_ring == 10, "big g3 first hit: event");
+    auto g3_second = HitHighlighted(0.105);
+    Check(g3_second.rune_hit && g3_second.rune_ring == 4,
+          "big g3 second hit: 105 mm -> ring 4");
+    Step(430);
+    Record("rune_big_group4");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 3 &&
+                snap.display_progress == 3,
+            "big group4: snapshot");
+      VerifyBigActivating("big group4");
+    }
+    auto g4_first = HitHighlighted(0.0);
+    Check(g4_first.rune_hit && g4_first.rune_ring == 10, "big g4 first hit: event");
+    auto g4_second = HitHighlighted(0.0);
+    Check(g4_second.rune_hit && g4_second.rune_ring == 10, "big g4 second hit: event");
+    Step(430);
+    Record("rune_big_group5");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 4 &&
+                snap.display_progress == 4,
+            "big group5: snapshot");
+      VerifyBigActivating("big group5");
+    }
+    auto g5_first = HitHighlighted(0.0);
+    Check(g5_first.rune_hit && g5_first.rune_outcome == "accepted", "big g5 first hit: event");
+    Step(2);
+    Record("rune_big_group5_secondary");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 5 &&
+                snap.display_progress == 4 && snap.hits == 9 &&
+                snap.secondary_remaining > 0.99 &&
+                snap.flash_arm == g5_first.rune_index,
+            "big group5 secondary: snapshot (still 4/5, 1 s window open)");
+      VerifyBigActivating("big group5 secondary");
+      for (int arm = 0; arm < 5; ++arm)
+        Check(!GeomVisible("rune_t" + std::to_string(arm) + "_progress_4"),
+              "big group5 secondary: progress_4 must stay dark at 4/5");
+    }
+    auto g5_second = HitHighlighted(0.0);
+    Check(g5_second.rune_hit && g5_second.rune_ring == 10 &&
+              g5_second.rune_outcome == "activated",
+          "big g5 second hit: event -> activated");
+    Record("rune_big_activated");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivated && snap.progress == 5 && snap.hits == 10 &&
+                snap.rings.size() == 10,
+            "big activated: snapshot");
+      const std::vector<int> expected_rings = {9, 5, 8, 10, 10, 4, 10, 10, 10, 10};
+      Check(snap.rings == expected_rings, "big activated: ring sequence");
+      // Average 86/10 = 8.6 -> table 5-22 row (8,9]: attack 200, defense 25, cooling 3x;
+      // 10 hits -> 60 s (table 5-23); 750 experience.
+      Check(Near(snap.average_ring, 8.6, 1e-9), "big activated: average ring");
+      Check(Near(snap.gain_duration, 60.0) && snap.attack_percent == 200 &&
+                snap.defense_percent == 25 && snap.cooling_multiplier == 3 &&
+                snap.experience == 750,
+            "big activated: gain table (avg 8.6, 10 hits)");
+      Check(snap.activation_count == 1 && snap.total_activations == 2,
+            "big activated: cumulative counts");
+      VerifyActivated("big activated");
+    }
+    // Wide 3/4 view of the activated state (all five arms fully lit, pedestal grounded).
+    report_ << "\n=== rune_wide_activated (free camera) ===\n";
+    {
+      const double brightness = engine_.Brightness();
+      engine_.SetBrightness(0.85);
+      engine_.Environment().SetAlbedo(0.30);
+      engine_.Environment().SetDarkSky(false);
+      FreeCapture("rune_wide_activated", {-1.0, 0.0, 1.50}, 5.2, 25.0, -10.0, 1280, 960, false);
+      engine_.SetBrightness(brightness);
+      engine_.Environment().SetAlbedo(config_.environment_albedo);
+      engine_.Environment().SetDarkSky(config_.dark_sky);
+    }
+
+    // ---- 4. Failure: wrong arm -> Failed dark state (R unpowered, gain cleared) ----
+    target->Trigger(engine_.Data());
+    Step(10);
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(Near(snap.detection_radius, 0.105, 1e-9) && snap.activation_count == 1,
+            "second big run: shrunk detection radius 105 mm after first activation");
+    }
+    auto wrong = HitUnlit(0.020);
+    Check(!wrong.rune_hit && wrong.rune_outcome == "wrong_blade" && wrong.rune_ring == 0,
+          "wrong arm: event");
+    Step(5);
+    Record("rune_failed");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kFailed && snap.last_outcome == "wrong_blade" &&
+                snap.progress == 0 && snap.hits == 0,
+            "failed: snapshot");
+      Check(snap.gain_duration == 0.0 && snap.attack_percent == 0 && snap.defense_percent == 0 &&
+                snap.cooling_multiplier == 0 && snap.experience == 0,
+            "failed: gain cleared");
+      VerifyDark("failed");
+      if (dark_look) Check(last_pixel_.glow <= 3, "failed: image has coloured glow pixels");
+    }
+    report_ << "\n=== rune_wide_failed (free camera) ===\n";
+    {
+      const double brightness = engine_.Brightness();
+      engine_.SetBrightness(0.90);
+      engine_.Environment().SetAlbedo(0.32);
+      engine_.Environment().SetDarkSky(false);
+      FreeCapture("rune_wide_failed", {-1.0, 0.0, 1.50}, 5.2, 25.0, -10.0, 1280, 960, false);
+      engine_.SetBrightness(brightness);
+      engine_.Environment().SetAlbedo(config_.environment_albedo);
+      engine_.Environment().SetDarkSky(config_.dark_sky);
+    }
+    Step(3100);  // 1.55 s > failed_hold (1.5 s from sim.yaml)
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kInactive && snap.last_outcome == "wrong_blade" &&
+                snap.gain_duration == 0.0 && snap.activation_count == 1,
+            "failed -> inactive: snapshot");
+      VerifyDark("inactive after failed");
+    }
+
+    // ---- 5. Red colour and runtime disable / enable ----
+    base.color = 0;
+    target->Configure(base, engine_.Data());
+    target->Trigger(engine_.Data());
+    Step(10);
+    Record("rune_red_group1");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && snap.color == 0, "red run: snapshot");
+      VerifyBigActivating("red group1");
+      if (dark_look)
+        Check(last_pixel_.red > last_pixel_.blue && last_pixel_.red > 30,
+            "red run: image is red-dominant");
+    }
+    const auto active_before = target->Snapshot(engine_.Data());
+    target->SetEnabled(false, engine_.Data());
+    Step(5);
+    Record("rune_disabled");
+    {
+      const int mocap =
+          engine_.Model()->body_mocapid[mj_name2id(engine_.Model(), mjOBJ_BODY, "rune_center")];
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(!snap.enabled && snap.state == aim::RuneState::kActivating,
+            "disabled: snapshot keeps state");
+      Check(std::abs(engine_.Data()->mocap_pos[3 * mocap] - 1000.0) < 1e-6,
+            "disabled: rune parked outside the arena");
+      for (int arm = 0; arm < 5; ++arm) ExpectArm(arm, ArmExpect{}, "disabled");
+      Check(!GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
+            "disabled: R hidden");
+      if (dark_look) Check(last_pixel_.glow <= 3, "disabled: image has rune glow pixels");
+      Check(Near(snap.angle, active_before.angle, 1e-12), "disabled: rotation frozen");
+    }
+    target->SetEnabled(true, engine_.Data());
+    Step(5);
+    Record("rune_reenabled");
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.enabled && snap.state == aim::RuneState::kActivating &&
+                snap.targets == active_before.targets,
+            "re-enabled: snapshot restored");
+      VerifyBigActivating("re-enabled");
+      if (dark_look) Check(last_pixel_.red > 30, "re-enabled: red glow restored");
+    }
+
+    // ---- 6. Wide 3D view: big group 2 (two pending targets + 1/5 progress), blue ----
+    base.color = 1;
+    target->Configure(base, engine_.Data());
+    target->Trigger(engine_.Data());
+    Step(10);
+    auto wide_first = HitHighlighted(0.020);
+    Check(wide_first.rune_hit, "wide setup: g1 first hit");
+    auto wide_second = HitHighlighted(0.085);
+    Check(wide_second.rune_hit, "wide setup: g1 second hit");
+    Step(430);
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout &&
+                snap.display_progress == 1,
+            "wide setup: group 2 at 1/5");
+      VerifyBigActivating("wide group2");
+    }
+    report_ << "\n=== rune_wide_3d (free camera) ===\n";
+    {
+      const double brightness = engine_.Brightness();
+      engine_.SetBrightness(0.95);
+      engine_.Environment().SetAlbedo(0.32);
+      engine_.Environment().SetDarkSky(false);
+      FreeCapture("rune_wide_3d", {-1.0, 0.0, 1.50}, 5.2, 25.0, -10.0, 1280, 960, false);
+      engine_.SetBrightness(brightness);
+      engine_.Environment().SetAlbedo(config_.environment_albedo);
+      engine_.Environment().SetDarkSky(config_.dark_sky);
+    }
+
+    report_ << "\n";
+    if (failures_ > 0) {
+      report_ << "RESULT: " << failures_ << " check(s) FAILED\n";
+      throw std::runtime_error("Rune capture probe had " + std::to_string(failures_) +
+                               " failed checks");
+    }
+    report_ << "RESULT: all rune capture checks passed\n";
+  }
+
+ private:
+  aim::RuneTarget* rune() { return engine_.Rune(); }
+
+  void Check(bool ok, const std::string& message) {
+    if (ok) return;
+    ++failures_;
+    report_ << "  FAIL: " << message << "\n";
+    std::cerr << "RUNE CHECK FAIL: " << message << '\n';
+  }
+  void Require(bool ok, const std::string& message) {
+    if (!ok) throw std::runtime_error("Rune probe setup failed: " + message);
+  }
+  void Step(int steps) {
+    for (int index = 0; index < steps; ++index) engine_.Step();
+  }
+
+  bool GeomVisible(const std::string& geom_name) const {
+    const int geom = mj_name2id(engine_.Model(), mjOBJ_GEOM, geom_name.c_str());
+    if (geom < 0) return false;
+    const int material = engine_.Model()->geom_matid[geom];
+    return material >= 0 && engine_.Model()->mat_rgba[4 * material + 3] > 0.5f;
+  }
+  double GeomRed(const std::string& geom_name) const {
+    const int geom = mj_name2id(engine_.Model(), mjOBJ_GEOM, geom_name.c_str());
+    if (geom < 0) return -1.0;
+    const int material = engine_.Model()->geom_matid[geom];
+    return material >= 0 ? engine_.Model()->mat_rgba[4 * material] : -1.0;
+  }
+
+  std::string Visuals() const {
+    std::string out;
+    for (int arm = 0; arm < 5; ++arm) {
+      const std::string prefix = "rune_t" + std::to_string(arm) + "_";
+      std::string parts;
+      auto add = [&](const char* label, const char* suffix) {
+        if (!GeomVisible(prefix + suffix)) return;
+        if (!parts.empty()) parts += ",";
+        parts += label;
+      };
+      add("active", "target_active");
+      add("activated", "target_activated");
+      add("completed", "target_completed");
+      add("pad", "padding");
+      add("leg1", "legging_1");
+      add("leg2", "legging_2");
+      add("leg3", "legging_3");
+      add("arrows", "arrows");
+      std::string progress;
+      for (int k = 0; k < 5; ++k)
+        progress += GeomVisible(prefix + "progress_" + std::to_string(k)) ? '1' : '0';
+      out += "arm" + std::to_string(arm) + "[" + (parts.empty() ? "-" : parts) +
+             " prog=" + progress + "] ";
+    }
+    out += std::string("R=") +
+           (GeomVisible("rune_r_powered") ? "powered"
+            : GeomVisible("rune_r_unpowered") ? "unpowered"
+                                              : "none");
+    return out;
+  }
+
+  std::string SnapshotText(const aim::RuneSnapshot& snap) const {
+    std::ostringstream out;
+    out << "state=" << StateName(snap.state) << " enabled=" << snap.enabled
+        << " big=" << snap.big << " color=" << snap.color << " dir=" << snap.direction
+        << " angle=" << snap.angle << " speed=" << snap.angular_speed
+        << " progress=" << snap.progress << " display=" << snap.display_progress
+        << " hits=" << snap.hits << " rings=[";
+    for (std::size_t index = 0; index < snap.rings.size(); ++index) {
+      if (index) out << ',';
+      out << snap.rings[index];
+    }
+    out << "] avg=" << snap.average_ring << " targets=[" << snap.targets[0] << ','
+        << snap.targets[1] << "] arm_hits=[" << snap.arm_hits[0] << ',' << snap.arm_hits[1] << ','
+        << snap.arm_hits[2] << ',' << snap.arm_hits[3] << ',' << snap.arm_hits[4] << "]"
+        << " detect=" << snap.detection_radius << " target_rem=" << snap.target_remaining
+        << " sec_rem=" << snap.secondary_remaining << " global_rem=" << snap.global_remaining
+        << " blackout=" << snap.blackout << " act_count=" << snap.activation_count
+        << " total_acts=" << snap.total_activations << " gain={dur=" << snap.gain_duration
+        << ",atk=" << snap.attack_percent << ",def=" << snap.defense_percent
+        << ",cool=" << snap.cooling_multiplier << ",exp=" << snap.experience << "}"
+        << " last=" << snap.last_outcome << " flash=" << snap.flash_arm
+        << " stats={contacts=" << snap.contacts << ",accepted=" << snap.accepted_hits
+        << ",rejected=" << snap.rejected_hits << ",rate=" << snap.hit_rate << ",plate=["
+        << snap.plate_hits[0] << ',' << snap.plate_hits[1] << ',' << snap.plate_hits[2] << ','
+        << snap.plate_hits[3] << ',' << snap.plate_hits[4] << "]}";
+    if (snap.big && snap.state == aim::RuneState::kActivating)
+      out << " a=" << snap.big_amplitude << " omega=" << snap.big_omega
+          << " t=" << snap.activating_time;
+    return out.str();
+  }
+
+  void Record(const std::string& name, bool capture = true) {
+    const auto snap = rune()->Snapshot(engine_.Data());
+    report_ << "\n=== " << name << " ===\n  snapshot: " << SnapshotText(snap)
+            << "\n  visuals: " << Visuals() << "\n";
+    if (!capture) return;
+    ShaderCapture(name);
+  }
+
+  void ShaderCapture(const std::string& name) {
+    aim::CameraMetrics metrics;
+    aim::CameraFrame ready;
+    const double marker = static_cast<double>(++marker_);
+    bool done = false;
+    for (int attempt = 0; attempt < 400 && !done; ++attempt) {
+      aim::CameraFrame frame;
+      frame.state = engine_.State();
+      frame.capture_wall_time = marker;
+      const bool completed = renderer_.RenderAsync(
+          engine_.Data(), std::move(frame), ready, config_.camera_shader, config_.camera_shadows,
+          config_.camera_exposure, config_.camera_bloom, config_.camera_lamp_intensity, metrics);
+      if (completed && ready.capture_wall_time == marker)
+        done = true;
+      else
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (!done) throw std::runtime_error("Rune shader capture timed out: " + name);
+    WritePpm((std::filesystem::path(directory_) / (name + ".ppm")).string(), ready.rgb,
+             ready.width, ready.height);
+    last_pixel_ = AnalyzePixels(ready.rgb);
+    report_ << "  camera " << ready.width << 'x' << ready.height
+            << " bright=" << last_pixel_.bright << " glow=" << last_pixel_.glow
+            << " red=" << last_pixel_.red << " blue=" << last_pixel_.blue << "\n";
+  }
+
+  void FreeCapture(const std::string& name, const std::array<double, 3>& lookat, double distance,
+                   double azimuth, double elevation, int width, int height, bool dark_sky) {
+    mjvScene scene;
+    mjrContext context;
+    mjv_defaultScene(&scene);
+    mjr_defaultContext(&context);
+    mjv_makeScene(engine_.Model(), &scene, engine_.Model()->ngeom + 100);
+    mjr_makeContext(engine_.Model(), &context, mjFONTSCALE_100);
+    mjr_resizeOffscreen(width, height, &context);
+    mjr_setBuffer(mjFB_OFFSCREEN, &context);
+    if (context.currentBuffer != mjFB_OFFSCREEN) {
+      mjv_freeScene(&scene);
+      mjr_freeContext(&context);
+      throw std::runtime_error("Free-camera offscreen framebuffer unavailable");
+    }
+    mjvOption option;
+    mjv_defaultOption(&option);
+    option.geomgroup[3] = 0;  // hide hitbox proxies like the viewer
+    mjvCamera camera;
+    mjv_defaultCamera(&camera);
+    camera.type = mjCAMERA_FREE;
+    for (int axis = 0; axis < 3; ++axis) camera.lookat[axis] = lookat[axis];
+    camera.distance = distance;
+    camera.azimuth = azimuth;
+    camera.elevation = elevation;
+    mjv_updateScene(engine_.Model(), engine_.Data(), &option, nullptr, &camera, mjCAT_ALL, &scene);
+    aim::SetBlackSky(&scene, dark_sky);
+    mjr_render({0, 0, width, height}, &scene, &context);
+    std::vector<unsigned char> raw(static_cast<std::size_t>(width) * height * 3);
+    mjr_readPixels(raw.data(), nullptr, {0, 0, width, height}, &context);
+    std::vector<unsigned char> rgb(raw.size());
+    const std::size_t row_size = static_cast<std::size_t>(width) * 3;
+    for (int row = 0; row < height; ++row)
+      std::memcpy(rgb.data() + row * row_size, raw.data() + (height - 1 - row) * row_size,
+                  row_size);
+    mjv_freeScene(&scene);
+    mjr_freeContext(&context);
+    WritePpm((std::filesystem::path(directory_) / (name + ".ppm")).string(), rgb, width, height);
+    last_pixel_ = AnalyzePixels(rgb);
+    report_ << "  free camera " << width << 'x' << height << " lookat=(" << lookat[0] << ','
+            << lookat[1] << ',' << lookat[2] << ") dist=" << distance << " az=" << azimuth
+            << " el=" << elevation << " dark_sky=" << dark_sky
+            << " bright=" << last_pixel_.bright << " glow=" << last_pixel_.glow
+            << " red=" << last_pixel_.red << " blue=" << last_pixel_.blue << "\n";
+  }
+
+  // Points the gimbal at the rune centre and reports the projection error.
+  double AimAt(const std::array<double, 3>& target) {
+    engine_.SetMode(aim::ControlMode::kAuto);
+    double pitch = 0.0;
+    double yaw = 0.0;
+    for (int iteration = 0; iteration < 8; ++iteration) {
+      engine_.Mailbox().SetPitch(pitch);
+      engine_.Mailbox().SetYaw(yaw);
+      for (int index = 0; index < 160; ++index) engine_.Step();
+      const auto state = engine_.State();
+      mjtNum diff[3] = {target[0] - state.optical.position[0],
+                        target[1] - state.optical.position[1],
+                        target[2] - state.optical.position[2]};
+      mjtNum inverse[4], local[3];
+      mju_negQuat(inverse, state.optical.quaternion.data());
+      mju_rotVecQuat(local, diff, inverse);
+      const double pitch_error = std::atan2(-local[1], local[2]);
+      const double yaw_error = -std::atan2(local[0], local[2]);
+      pitch = std::clamp(pitch + pitch_error, -0.52, 0.78);
+      yaw = std::remainder(yaw + yaw_error, 2 * mjPI);
+      if (std::abs(pitch_error) < 5e-4 && std::abs(yaw_error) < 5e-4) break;
+    }
+    engine_.Mailbox().SetPitch(pitch);
+    engine_.Mailbox().SetYaw(yaw);
+    for (int index = 0; index < 160; ++index) engine_.Step();
+    const auto state = engine_.State();
+    mjtNum diff[3] = {target[0] - state.optical.position[0],
+                      target[1] - state.optical.position[1],
+                      target[2] - state.optical.position[2]};
+    mjtNum inverse[4], local[3];
+    mju_negQuat(inverse, state.optical.quaternion.data());
+    mju_rotVecQuat(local, diff, inverse);
+    const auto k = engine_.Intrinsics();
+    const double px = k.cx + k.fx * local[0] / local[2];
+    const double py = k.cy + k.fy * local[1] / local[2];
+    report_ << "Aim: pitch=" << pitch << " rad (" << pitch * 180.0 / kPi << " deg), yaw=" << yaw
+            << ", rune centre projects to (" << px << ", " << py << ") in "
+            << config_.camera_width << 'x' << config_.camera_height << " with K (" << k.fx << ", "
+            << k.fy << ", " << k.cx << ", " << k.cy << ")\n";
+    Check(px > config_.camera_width * 0.35 && px < config_.camera_width * 0.65 &&
+              py > config_.camera_height * 0.35 && py < config_.camera_height * 0.65,
+          "gimbal camera did not centre the rune");
+    return pitch;
+  }
+
+  // Synthetic front-side contact on a rune hitbox, mirroring ProjectilePool's HitEvent.
+  aim::HitEvent HitArm(int arm, double radial_m, bool front = true) {
+    auto* target = rune();
+    const auto center = target->TargetCenter(arm, engine_.Data());
+    const auto normal = target->TargetNormal(arm, engine_.Data());
+    // In-plane basis: world +Z projected into the target plane (targets are vertical).
+    double up[3] = {-normal[2] * normal[0], -normal[2] * normal[1], 1.0 - normal[2] * normal[2]};
+    const double length = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (length > 1e-9) {
+      up[0] /= length;
+      up[1] /= length;
+      up[2] /= length;
+    } else {
+      up[0] = 1.0;
+      up[1] = 0.0;
+      up[2] = 0.0;
+    }
+    aim::HitEvent event;
+    event.shot_id = ++shot_id_;
+    event.time = engine_.Data()->time;
+    event.target_type = "rune";
+    event.rune_index = arm;
+    event.geom_name = "rune_hitbox_" + std::to_string(arm);
+    const double side = front ? -1.0 : 1.0;
+    for (int axis = 0; axis < 3; ++axis)
+      event.position[axis] = center[axis] + normal[axis] * 0.004 + up[axis] * radial_m;
+    for (int axis = 0; axis < 3; ++axis) event.velocity[axis] = side * normal[axis] * 25.0;
+    target->HandleContact(event, engine_.Data());
+    report_ << "  hit arm=" << arm << " radial=" << radial_m * 1000.0
+            << " mm front=" << front << " -> rune_hit=" << event.rune_hit
+            << " ring=" << event.rune_ring << " radial_mm=" << event.rune_radial_mm
+            << " outcome=" << event.rune_outcome << "\n";
+    return event;
+  }
+
+  aim::HitEvent HitHighlighted(double radial_m) {
+    const auto snap = rune()->Snapshot(engine_.Data());
+    const int arm = snap.targets[0] >= 0 ? snap.targets[0] : snap.targets[1];
+    Require(arm >= 0, "HitHighlighted: no highlighted arm");
+    return HitArm(arm, radial_m);
+  }
+
+  aim::HitEvent HitUnlit(double radial_m, bool front = true) {
+    const auto snap = rune()->Snapshot(engine_.Data());
+    int arm = -1;
+    for (int index = 0; index < 5; ++index)
+      if (snap.targets[0] != index && snap.targets[1] != index) {
+        arm = index;
+        break;
+      }
+    Require(arm >= 0, "HitUnlit: no unlit arm");
+    return HitArm(arm, radial_m, front);
+  }
+
+  void ExpectArm(int arm, const ArmExpect& expect, const std::string& where) {
+    const std::string prefix = "rune_t" + std::to_string(arm) + "_";
+    auto visible = [&](const char* suffix) { return GeomVisible(prefix + suffix); };
+    const std::string label = where + ": arm" + std::to_string(arm) + " ";
+    Check(visible("target_active") == expect.active, label + "target_active");
+    Check(visible("target_activated") == expect.activated, label + "target_activated");
+    Check(visible("target_completed") == expect.completed, label + "target_completed");
+    Check(visible("padding") == expect.padding, label + "padding");
+    Check(visible("legging_1") == expect.leg1, label + "legging_1");
+    Check(visible("legging_2") == expect.leg2, label + "legging_2");
+    Check(visible("legging_3") == expect.leg3, label + "legging_3");
+    Check(visible("arrows") == expect.arrows, label + "arrows");
+    if (expect.progress >= 0)
+      for (int k = 0; k < 5; ++k)
+        Check(visible(("progress_" + std::to_string(k)).c_str()) == (k < expect.progress),
+              label + "progress_" + std::to_string(k));
+  }
+
+  void VerifyDark(const std::string& where) {
+    for (int arm = 0; arm < 5; ++arm) ExpectArm(arm, ArmExpect{}, where);
+    Check(GeomVisible("rune_r_unpowered") && !GeomVisible("rune_r_powered"),
+          where + ": R unpowered visible / powered hidden");
+  }
+
+  void VerifyActivated(const std::string& where) {
+    for (int arm = 0; arm < 5; ++arm) {
+      ArmExpect expect;
+      expect.completed = true;
+      expect.padding = true;
+      expect.leg1 = expect.leg2 = expect.leg3 = true;
+      expect.progress = 5;
+      ExpectArm(arm, expect, where);
+    }
+    Check(GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
+          where + ": R powered");
+  }
+
+  void VerifySmallActivating(const std::string& where) {
+    const auto snap = rune()->Snapshot(engine_.Data());
+    Check(snap.state == aim::RuneState::kActivating && !snap.big && !snap.blackout &&
+              snap.progress == static_cast<int>(snap.rings.size()) &&
+              snap.targets[0] >= 0 && snap.targets[1] == -1,
+          where + ": small activating snapshot");
+    if (snap.hits > 0) {
+      int total = 0;
+      for (int ring : snap.rings) total += ring;
+      Check(Near(snap.average_ring, static_cast<double>(total) / snap.hits, 1e-9),
+            where + ": live average_ring");
+    }
+    Check(GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
+          where + ": R powered");
+    for (int arm = 0; arm < 5; ++arm) {
+      const bool highlighted = snap.targets[0] == arm;
+      const bool hit = snap.arm_hits[arm] > 0;
+      ArmExpect expect;
+      expect.active = highlighted;
+      expect.arrows = highlighted;
+      expect.activated = hit;  // small hit arm keeps its outer ring
+      expect.leg1 = expect.leg2 = expect.leg3 = hit;
+      expect.progress = 0;
+      ExpectArm(arm, expect, where);
+    }
+  }
+
+  void VerifyBigActivating(const std::string& where) {
+    const auto snap = rune()->Snapshot(engine_.Data());
+    // Snapshot has no "secondary" flag: the 1 s second-target window is the only state
+    // with a running secondary timer (and exactly one pending target).
+    const bool secondary = snap.secondary_remaining > 0.0;
+    const int target_count =
+        (snap.targets[0] >= 0 ? 1 : 0) + (snap.targets[1] >= 0 ? 1 : 0);
+    const int expected_count = secondary ? 1 : 2;
+    Check(snap.state == aim::RuneState::kActivating && snap.big && !snap.blackout,
+          where + ": big activating snapshot");
+    Check(target_count == expected_count, where + ": highlighted target count");
+    if (expected_count == 2)
+      Check(snap.targets[0] != snap.targets[1], where + ": two distinct targets");
+    Check(snap.hits == static_cast<int>(snap.rings.size()),
+          where + ": hits == ring history size");
+    int total = 0;
+    for (int ring : snap.rings) total += ring;
+    Check(Near(snap.average_ring, snap.hits > 0 ? static_cast<double>(total) / snap.hits : 0.0,
+               1e-9),
+          where + ": live average_ring");
+    const int expected_display = secondary ? snap.progress - 1 : snap.progress;
+    Check(snap.display_progress == expected_display, where + ": display_progress formula");
+    Check(GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
+          where + ": R powered");
+    if (snap.flash_arm >= 0)
+      Check(snap.arm_hits[snap.flash_arm] > 0 && snap.targets[0] != snap.flash_arm &&
+                snap.targets[1] != snap.flash_arm,
+            where + ": flash arm is a non-highlighted hit arm");
+    for (int arm = 0; arm < 5; ++arm) {
+      const bool highlighted = snap.targets[0] == arm || snap.targets[1] == arm;
+      const bool hit = snap.arm_hits[arm] > 0;
+      ArmExpect expect;
+      expect.active = highlighted;
+      expect.arrows = highlighted;
+      // Big rune: a hit arm only shows the brief target_activated flash; a previously
+      // hit arm that is highlighted again shows the pending pattern + arrows only.
+      expect.activated = snap.flash_arm == arm;
+      expect.leg1 = hit && !highlighted;
+      expect.progress = highlighted ? 0 : snap.display_progress;
+      ExpectArm(arm, expect, where);
+    }
+  }
+
+  void VerifyBlackout(const std::string& where) {
+    const auto snap = rune()->Snapshot(engine_.Data());
+    Check(snap.state == aim::RuneState::kActivating && snap.blackout &&
+              snap.targets[0] == -1 && snap.targets[1] == -1,
+          where + ": blackout snapshot (no pending targets)");
+    Check(GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
+          where + ": R stays powered during blackout");
+    for (int arm = 0; arm < 5; ++arm) {
+      const bool hit = snap.arm_hits[arm] > 0;
+      const bool flash = snap.flash_arm == arm;
+      ArmExpect expect;
+      expect.leg1 = hit;
+      if (snap.big) {
+        expect.activated = flash;  // big: dark target, leg1 stays, flash only 0.15 s
+      } else {
+        expect.activated = hit;  // small: hit arm keeps its activated lights + flash
+        expect.leg2 = expect.leg3 = hit;
+      }
+      expect.progress = 0;
+      ExpectArm(arm, expect, where);
+    }
+  }
+
+  aim::Config config_;
+  std::string directory_;
+  aim::Engine engine_;
+  aim::CameraRenderer renderer_;
+  std::ofstream report_;
+  int marker_ = 0;
+  std::uint64_t shot_id_ = 0;
+  PixelStats last_pixel_;
+  int failures_ = 0;
+};
+}  // namespace rune_probe
+
+extern "C" int RunRuneRenderProbe(const char* config_path, const char* output_dir) {
+  namespace aim = rm_auto_aim_sim;
+  try {
+    auto config = aim::Config::Load(config_path);
+    // Only the rune is in frame; armour/outpost regression is covered by their own probes.
+    config.armor_enabled = false;
+    config.outpost_enabled = false;
+    config.rune_enabled = true;
+    rune_probe::RuneProbe probe(config, output_dir);
+    probe.Run();
+    std::cout << "PASS: rune states captured through CameraRenderer into " << output_dir
+              << " (see rune_report.txt)\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "RUNE RENDER FAIL: " << error.what() << '\n';
     return 1;
   }
 }

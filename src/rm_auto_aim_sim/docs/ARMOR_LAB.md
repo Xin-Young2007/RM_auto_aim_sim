@@ -174,3 +174,35 @@ LED 饱和时的高亮颜色；0.65 的测试中红蓝灯条均通过灰度阈�
 回归测试改用 `tests/test_config.yaml` 固定场景和参数，避免实际相机分辨率、K、
 发射频率等运行设置改变物理测试假设。你的 `config/sim.yaml` 仍会在正常启动时
 完整检查；相机 K 必须与该配置的分辨率相匹配。
+
+## 7. 能量机关（POWER RUNE，5 臂，RMUC 2027 §5.6.3）
+
+实验场 `scenes/lab.xml` 在四板/前哨站之外新增第三个靶标模块：能量机关（`scenes/rune.xml` 与
+`scenes/rune_mesh/*.obj`，网格取自 Rust 模拟器 `POWER.glb` 的 FACE_1 五臂风车）。它是**独立的模块开关**
+（`rune_enabled`，默认 `sim.yaml` 为 `true`、代码缺省 `false`），与 ARMOR / OUTPOST 可任意组合，运行时用
+POWER RUNE 面板底部 **Enabled** 切换（取消后整机停放到场外，不可见也不可命中）。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `rune_x/y/z` | -1 / 0 / 2.6 m | 符心世界坐标；默认在云台 (-5,0,0.65) 前 4 m、高于地面 2.6 m；支架随符心移动、底座默认落地 |
+| `rune_heading` | 0 rad | 符面朝向（绕世界 Z，±π）；0 = 正对初始相机（法线 −X）|
+| `rune_mode` | `big` | `small` 小符（匀速 π/3、五组单靶）/ `big` 大符（激活中 `a·sin(ωt)+b`、五组双靶）|
+| `rune_direction` | `random` | `cw`/`ccw`/`random`（每局随机后固定）|
+| `rune_initial_angle` | 0 rad | 0 号臂初始径向角 |
+| `rune_color` / `rune_light_whiteness` | `blue` / 0.06 | 队伍色与混白（与四板/前哨站同算法）|
+| `rune_auto_start` / `rune_inactive_delay` | true / 1.0 s | 练习模式自动开始与未激活等待 |
+| `rune_activated_hold` / `rune_failed_hold` | 6.0 s / 1.5 s | 已激活展示（0 = 规则增益 30–60 s / 小符 45 s）与失败停留 |
+| `rune_wrong_hit_fails` | true | 2027 严格规则：错靶/黑屏期命中/重复命中即失败；false = Rust FUNNY 宽容模式 |
+| `rune_seed` | 1 | 随机种子（0 随机）；可复现方向/靶位/a/ω |
+| `rune_activation_count` | 0 | 大符累计激活次数初值 0..2（1→检测半径 105 mm，2→60 mm）；运行中由成功激活累加 |
+
+规则要点：2.5 s 主窗口、大符 1.0 s 第二靶窗口、200 ms 组间黑屏、20 s 全局窗口（安全网）；
+`ring = clamp(11−ceil(round(radial_mm)/15),1,10)`（环 1 最外 135–150 mm、环 10 中心 0–15 mm）；
+大符按平均环与命中臂数查表 5-22/5-23（攻击 150/200/300%、防御 25/50%、冷却无/2/3/5 倍、30–60 s、750 经验），
+小符 45 s / 防御 25% / 额外经验上限 1200。完整规则、灯效映射、ROS 接口、与规则图的差异和验证步骤见
+`/home/twy/RM_Simulation/RUNE_GUIDE.md`，实现细节见 `RUNE_实现记录.md`。
+
+几何/模型：五臂 72°、靶心半径 0.70 m、中心高度 2.6 m、靶盘实测 Φ300 mm（名义 Φ308 / 有效检测 Φ300）、
+R 标识 Φ106、三圈环带 15–35/55–75/115–135 mm；67 个可切换材质、250,445 顶点 / 87,988 三角（8.4 MB OBJ）；
+模型编译 ≈0.06 s（热）/0.5 s（冷），渲染/物理无回归（见 `PERFORMANCE.md` 与 RUNE_GUIDE §9.2）。
+默认暗场相机下未激活/失败的能量机关几乎全黑（无发光），属高对比检测外观；看机构本体用 Orbit 视角。

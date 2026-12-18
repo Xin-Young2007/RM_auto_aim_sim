@@ -25,3 +25,14 @@ their binaries are not included in this source archive.
 - RMUC 接口参考 https://github.com/ling37luo/rmuc2026-mujoco ，验证版本
   `3db8efe6ebd478c1a6da42aaa4e2323c26129b8a`。本仓库仅实现导入接口，
   不包含官方 STEP/PDF 或派生场地资产；遵循上游 `ASSET_POLICY.md`。
+
+## 能量机关（Power Rune）
+
+- 外观模型来自本地 Rust/Bevy 模拟器 `at_vision_simulator`（`Blackjack200/at_vision_simulator`，
+  AGPL-3.0）的 `src/assets/POWER.glb`（FACE_1 一侧）。`tools/export_rune_mesh.py`
+  仅在本地把该 glTF 的节点变换与材质拆分成 `scenes/rune_mesh/*.obj`，未复制 Rust 源码；
+  派生网格沿用源模型的外观设计，版权归原作者/原赛事素材权利人所有。
+- 2027 规则参数与机制参考 RMUC 2027 规则手册 V1.0.0 §4.3.2.3 / §5.6.3，以及
+  `dengzhihang520/rm_aim_sim`（Godot，MIT）的 `docs/power_rune.md` 与
+  `scripts/power_rune.gd`（仅作为 2027 行为与灯效语义的对照，未复制其代码或网格）。
+- 规则原文与品牌标识版权归 DJI / RoboMaster；规则引用不代表官方认证。

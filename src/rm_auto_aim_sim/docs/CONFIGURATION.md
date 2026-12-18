@@ -116,10 +116,43 @@ FPS、CPU、RSS、命中数等文本是实测输出，不是可调参数。
 
 ARMOR 和 OUTPOST 的混白控件分别位于各自目标组；CAMERA / LIGHT 仅保留全局场景与相机设置。ARMOR 的 Normal up / Heading 也已可直接编辑。
 
+## 能量机关 POWER RUNE（RMUC 2027 §5.6.3）
+
+`rune_*` 为第三个靶标模块（五臂 72°、靶心半径 0.7 m、默认符心 (-1,0,2.6)、中心高 2.6 m）。
+`sim.yaml` 默认开启大符（`rune_enabled: true`），`config_fields.def` 缺省 `false`（无 rune 配置的旧 YAML/夹具默认关闭）。
+几何为规则固定值，不是配置项；UI 面板位于 OUTPOST 与 CAMERA/LIGHT 之间。
+
+| UI 名称 | YAML 参数 | 默认 | 范围 / 说明 |
+|---|---|---|---|
+| Enabled | `rune_enabled` | sim `true` / 字段 `false` | 启动开关；运行中可在面板实时切换（停放到场外/恢复）|
+| Center XYZ [m] | `rune_x/y/z` | -1 / 0 / 2.6 | 符心世界坐标；支架随符心移动、底座默认落地 |
+| Heading [rad] | `rune_heading` | 0.0 | 符面绕世界 Z 朝向 [−π,π]；0 正对初始相机 |
+| Size | `rune_mode` | `big` | `small` 小符（匀速 π/3、五组单靶）/ `big` 大符（激活中正弦变速、五组双靶）；切换会重开一轮并恢复累计激活次数为启动值 |
+| Color | `rune_color` | `blue` | `red`/`blue` |
+| Direction | `rune_direction` | `random` | `cw`/`ccw`/`random`（UI 显式写入 CW/CCW；改方向时大符正弦按新方向重算、角度连续）|
+| LED white mix | `rune_light_whiteness` | 0.06 | [0,1]，与四板/前哨站同算法；`Restore YAML look` 恢复 |
+| Auto start | `rune_auto_start` | true | 未激活等待后自动进入正在激活（练习模式）|
+| Strict rules | `rune_wrong_hit_fails` | true | true=2027 规则错靶/黑屏命中/重复命中即失败；false=Rust 宽容模式 |
+| Restart run | —（动作）| — | 立即重开一轮，保留大符累计激活次数 |
+| Reset rune | —（动作）| — | 恢复启动配置（位置/朝向/大小/颜色/混白/自动开始/严格规则）、累计次数、状态与 rune 统计；不改 viewer 相机/外观 |
+| State / Geometry | —（只读）| — | 10 行状态读数（每行 ≤20 字符，黑屏状态带 `*`）与几何提示 |
+| （无 UI）| `rune_initial_angle` | 0.0 | 0 号臂初始径向角 rad |
+| （无 UI）| `rune_inactive_delay` | 1.0 | 未激活/失败恢复/激活结束后的等待 [0,120] s |
+| （无 UI）| `rune_activated_hold` | 6.0 | 已激活展示 [0,600] s；0 = 按规则增益时长（30–60 s / 小符 45 s）|
+| （无 UI）| `rune_failed_hold` | 1.5 | 失败停留 (0,60] s |
+| （无 UI）| `rune_seed` | 1 | 随机种子 ≥0；0 = 每次启动随机 |
+| （无 UI）| `rune_activation_count` | 0 | 大符累计激活次数初值 [0,2]；1 → 有效检测半径 105 mm，2 → 60 mm |
+
+`rune_angular_speed` / 大符 `a`、`ω` 不是配置项：小符与非激活大符恒 π/3 rad/s，大符激活中
+`a·sin(ωt)+b`（a∈[0.780,1.045]、ω∈[1.884,2.000]、b=2.090−a，每次进入激活随机重置）。参数校验见
+`config.cpp`（`Rune ...` 报错）；`configuration_contract` 检查 sim.yaml 与字段一一对应。
+命中统计：rune 命中不计入 `armor_hits`/`hit_rate`/`plate_hits`/`outpost_plate_hits`，由独立的
+`rune_hits`、`rune_rate`、`rune_plate_hits[5]` 与 `/sim/rune_*` 话题发布。详见 `/home/twy/RM_Simulation/RUNE_GUIDE.md`。
+
 ## 连续 yaw
 
 默认 `yaw_continuous: true`，AUTO AIM LAB → **Continuous yaw** 可实时切换。连续模式取消 yaw 机械限位，内部角度连续累积；ROS yaw 与 JointState.position 反馈归一化到 [-π,π]，到边界时数值跳变但姿态连续。例如从 +179° 指向 -179°，向正方向转 2°，不会绕回 358°。速度由真实小角增量计算，跨界时没有反馈速度尖峰。输入单位仍是 rad。
 
 `yaw_min` / `yaw_max` 只在 `yaw_continuous: false` 时限制转动，pitch 上下限始终生效。运行中关闭连续模式会将 yaw 映射到等价单圈角并限幅，丢弃当前 yaw 目标；AUTO 下后续命令继续按限位跟踪。
 
-命中统计中的 hits / hit_rate 为两种目标合计；`plate_hits[4]` 继续仅表示四板 ARMOR，新增 `outpost_plate_hits[3]` 表示前哨站。首次接触事件增加 `target_type`（armor/outpost/environment），`armor_index` 是该类目标内部板号。
+命中统计中的 hits / hit_rate 为四板+前哨站合计（能量机关不计入，单独统计）；`plate_hits[4]` 仅表示四板 ARMOR，`outpost_plate_hits[3]` 表示前哨站，`rune_plate_hits[5]` 表示能量机关五臂。首次接触事件增加 `target_type`（armor/outpost/rune/environment），`armor_index` 是该类目标内部板号（rune 为 −1，用 `rune_index`）。

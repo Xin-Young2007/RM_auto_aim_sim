@@ -1,0 +1,1274 @@
+// Power Rune mechanics, visuals, hit feedback and projectile contact tests.
+// Rules: RMUC 2027 V1.0.0 section 5.6.3; model: Rust simulator POWER.glb.
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "rm_auto_aim_sim/engine.hpp"
+
+namespace aim = rm_auto_aim_sim;
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+
+void Check(bool ok, const std::string& message) {
+  if (!ok) throw std::runtime_error(message);
+}
+bool Near(double a, double b, double tol = 1e-6) { return std::abs(a - b) <= tol; }
+bool AngleNear(double a, double b, double tol = 1e-6) {
+  return std::abs(std::remainder(a - b, 2 * kPi)) <= tol;
+}
+
+double MatAlpha(const aim::Engine& engine, const std::string& geom_name) {
+  const int geom = mj_name2id(engine.Model(), mjOBJ_GEOM, geom_name.c_str());
+  Check(geom >= 0, "Missing rune geom " + geom_name);
+  const int material = engine.Model()->geom_matid[geom];
+  Check(material >= 0, "Missing material for " + geom_name);
+  return engine.Model()->mat_rgba[4 * material + 3];
+}
+double MatEmission(const aim::Engine& engine, const std::string& geom_name) {
+  const int geom = mj_name2id(engine.Model(), mjOBJ_GEOM, geom_name.c_str());
+  const int material = engine.Model()->geom_matid[geom];
+  return engine.Model()->mat_emission[material];
+}
+bool Visible(const aim::Engine& engine, const std::string& geom_name) {
+  return MatAlpha(engine, geom_name) > 0.5;
+}
+bool Glowing(const aim::Engine& engine, const std::string& geom_name) {
+  return Visible(engine, geom_name) && MatEmission(engine, geom_name) > 0.5;
+}
+
+std::string ArmGeom(int arm, const std::string& suffix) {
+  return "rune_t" + std::to_string(arm) + "_" + suffix;
+}
+
+void Forward(aim::Engine& engine) { mj_forward(engine.Model(), engine.Data()); }
+
+// Advances only the rune mechanics/rotation on the engine's own mjData (no physics).
+// This isolates rule timers from the 2000 Hz projectile simulation and is much faster.
+void AdvanceRune(aim::Engine& engine, double seconds, double dt = 0.01) {
+  auto* rune = engine.Rune();
+  Check(rune != nullptr, "Rune target missing");
+  const int steps = static_cast<int>(std::llround(seconds / dt));
+  for (int i = 0; i < steps; ++i) rune->Advance(dt, engine.Data());
+  Forward(engine);
+}
+
+aim::RuneSettings SettingsFromEngine(aim::Engine& engine) { return engine.Rune()->Settings(); }
+
+void ConfigureSmall(aim::Engine& engine) {
+  auto settings = SettingsFromEngine(engine);
+  settings.big = false;
+  engine.Rune()->Configure(settings, engine.Data());
+}
+void ConfigureBig(aim::Engine& engine) {
+  auto settings = SettingsFromEngine(engine);
+  settings.big = true;
+  engine.Rune()->Configure(settings, engine.Data());
+}
+
+std::uint64_t shot_counter = 0;
+
+// Synthetic front-side hit at a known radial offset (mm) on `arm`, using the live arm
+// pose. Mirrors what ProjectilePool reports: contact on the front face, velocity along
+// the inward face normal.
+aim::HitEvent Hit(aim::Engine& engine, int arm, double radial_mm) {
+  auto* rune = engine.Rune();
+  Check(rune != nullptr, "Rune target missing");
+  const auto center = rune->TargetCenter(arm, engine.Data());
+  const auto normal = rune->TargetNormal(arm, engine.Data());
+  aim::HitEvent event;
+  event.shot_id = ++shot_counter;
+  event.time = engine.Data()->time;
+  event.target_type = "rune";
+  event.rune_index = arm;
+  event.geom_name = "rune_hitbox_" + std::to_string(arm);
+  // Contact on the front face, then a radial offset along world +Z projected into the
+  // target plane (the face normal is always horizontal, so +Z is perpendicular to it).
+  event.position = {center[0] + normal[0] * 0.005, center[1] + normal[1] * 0.005,
+                    center[2] + normal[2] * 0.005};
+  const double radial = radial_mm / 1000.0;
+  const double z_dot_n = normal[2];
+  event.position[0] += (-z_dot_n * normal[0]) * radial;
+  event.position[1] += (-z_dot_n * normal[1]) * radial;
+  event.position[2] += (1.0 - z_dot_n * normal[2]) * radial;
+  event.velocity = {-normal[0] * 25.0, -normal[1] * 25.0, -normal[2] * 25.0};
+  rune->HandleContact(event, engine.Data());
+  return event;
+}
+
+int RemainingTarget(const aim::RuneSnapshot& snapshot) {
+  return snapshot.targets[0] >= 0 ? snapshot.targets[0] : snapshot.targets[1];
+}
+
+int NonHighlightedArm(const aim::RuneSnapshot& snapshot) {
+  for (int arm = 0; arm < 5; ++arm)
+    if (snapshot.targets[0] != arm && snapshot.targets[1] != arm) return arm;
+  return -1;
+}
+
+void CheckArmVisualsDark(aim::Engine& engine, int arm) {
+  const std::string prefix = "arm " + std::to_string(arm) + ": ";
+  Check(!Visible(engine, ArmGeom(arm, "target_active")), prefix + "target_active should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "target_activated")),
+        prefix + "target_activated should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "target_completed")),
+        prefix + "target_completed should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "padding")), prefix + "padding should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "legging_1")), prefix + "legging_1 should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "legging_2")), prefix + "legging_2 should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "legging_3")), prefix + "legging_3 should be hidden");
+  Check(!Visible(engine, ArmGeom(arm, "arrows")), prefix + "arrows should be hidden");
+  for (int k = 0; k < 5; ++k)
+    Check(!Visible(engine, ArmGeom(arm, "progress_" + std::to_string(k))),
+          prefix + "progress segment should be hidden");
+}
+
+void CheckAllArmsDark(aim::Engine& engine) {
+  for (int arm = 0; arm < 5; ++arm) CheckArmVisualsDark(engine, arm);
+  Check(Visible(engine, "rune_r_unpowered"), "R unpowered should be visible");
+  Check(!Visible(engine, "rune_r_powered"), "R powered should be hidden");
+}
+
+void CheckActivatedVisuals(aim::Engine& engine) {
+  for (int arm = 0; arm < 5; ++arm) {
+    Check(!Visible(engine, ArmGeom(arm, "target_active")), "activated: target_active off");
+    Check(!Visible(engine, ArmGeom(arm, "target_activated")), "activated: target_activated off");
+    Check(Visible(engine, ArmGeom(arm, "target_completed")), "activated: target_completed on");
+    Check(Visible(engine, ArmGeom(arm, "padding")), "activated: padding on");
+    Check(Visible(engine, ArmGeom(arm, "legging_1")), "activated: legging_1 on");
+    Check(Visible(engine, ArmGeom(arm, "legging_2")), "activated: legging_2 on");
+    Check(Visible(engine, ArmGeom(arm, "legging_3")), "activated: legging_3 on");
+    Check(!Visible(engine, ArmGeom(arm, "arrows")), "activated: arrows off");
+    for (int k = 0; k < 5; ++k)
+      Check(Visible(engine, ArmGeom(arm, "progress_" + std::to_string(k))),
+            "activated: progress segment on");
+  }
+  Check(Visible(engine, "rune_r_powered"), "activated: R powered");
+  Check(!Visible(engine, "rune_r_unpowered"), "activated: R unpowered off");
+}
+
+// Completes one small-rune group: hit the highlighted arm, wait out the 200 ms blackout
+// (or return immediately when that was the fifth group).
+void SmallHitAndSettle(aim::Engine& engine, double radial_mm) {
+  auto snapshot = engine.Rune()->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating, "small: expected activating");
+  Check(snapshot.blackout == false, "small: expected highlights on");
+  Check(snapshot.targets[0] >= 0, "small: expected one highlighted arm");
+  const auto event = Hit(engine, snapshot.targets[0], radial_mm);
+  Check(event.rune_hit, "small: highlighted hit must be accepted");
+  snapshot = engine.Rune()->Snapshot();
+  if (snapshot.state == aim::RuneState::kActivating) {
+    AdvanceRune(engine, aim::RuneTarget::kBlackout + 0.06);
+  }
+}
+
+// Completes one big-rune group with two controlled hits. Assumes highlights are active.
+void BigHitPair(aim::Engine& engine, double first_mm, double second_mm) {
+  auto snapshot = engine.Rune()->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating && !snapshot.blackout,
+        "big: expected highlights on");
+  Check(snapshot.targets[0] >= 0 && snapshot.targets[1] >= 0 &&
+            snapshot.targets[0] != snapshot.targets[1],
+        "big: expected two distinct highlighted arms");
+  const int first = snapshot.targets[0];
+  const int second = snapshot.targets[1];
+  auto event = Hit(engine, first, first_mm);
+  Check(event.rune_hit, "big: first hit must be accepted");
+  if (engine.Rune()->Snapshot().state == aim::RuneState::kActivating) {
+    event = Hit(engine, second, second_mm);
+    Check(event.rune_hit, "big: second hit must be accepted");
+  }
+  if (engine.Rune()->Snapshot().state == aim::RuneState::kActivating) {
+    AdvanceRune(engine, aim::RuneTarget::kBlackout + 0.06);
+  }
+}
+
+void TestPoseAndMaterials(aim::Engine& engine) {
+  auto* rune = engine.Rune();
+  Check(rune != nullptr, "Rune target missing from lab scene");
+  Check(rune->Enabled(), "Rune should start enabled from config");
+  const auto initial = rune->Snapshot();
+  Check(initial.state == aim::RuneState::kInactive, "Rune should start inactive");
+  Check(initial.enabled && initial.big && initial.color == 1 && initial.direction == -1,
+        "Startup snapshot mismatch");
+  Check(Near(initial.center[0], -2.0) && Near(initial.center[1], 0.0) &&
+            Near(initial.center[2], 2.6),
+        "Startup rune centre mismatch");
+
+  // Five arms on a 0.7 m circle, 72 degrees apart, facing -X at heading 0.
+  for (int arm = 0; arm < 5; ++arm) {
+    const double theta = arm * 2 * kPi / 5;
+    const auto center = rune->TargetCenter(arm, engine.Data());
+    Check(Near(center[0], -2.0) && Near(center[1], -0.7 * std::cos(theta), 2e-6) &&
+              Near(center[2], 2.6 + 0.7 * std::sin(theta), 2e-6),
+          "Arm target centre orbit mismatch");
+    const auto normal = rune->TargetNormal(arm, engine.Data());
+    Check(Near(normal[0], -1.0) && Near(normal[1], 0.0, 1e-6) && Near(normal[2], 0.0, 1e-6),
+          "Arm face normal must point to -X at heading 0");
+    const auto face = rune->FaceNormal(engine.Data());
+    Check(Near(face[0], -1.0) && Near(face[1], 0.0, 1e-6), "Face normal mismatch");
+    const int geom = mj_name2id(engine.Model(), mjOBJ_GEOM,
+                                ("rune_hitbox_" + std::to_string(arm)).c_str());
+    Check(geom >= 0, "Rune hitbox missing");
+    const auto* hit_pos = engine.Data()->geom_xpos + 3 * geom;
+    Check(Near(hit_pos[0], center[0], 1e-6) && Near(hit_pos[1], center[1], 1e-6) &&
+              Near(hit_pos[2], center[2], 1e-6),
+          "Hitbox must sit at the target centre");
+    Check(Near(engine.Model()->geom_size[3 * geom], 0.150, 1e-6) &&
+              Near(engine.Model()->geom_size[3 * geom + 1], 0.010, 1e-6),
+          "Hitbox must be a 150 mm radius, 20 mm thick cylinder");
+  }
+  Check(MatAlpha(engine, "rune_pedestal_mesh") > 0.5 && MatAlpha(engine, "rune_frame_mesh") > 0.5,
+        "Dark structure should always be visible");
+  CheckAllArmsDark(engine);
+
+  // Trigger: R powers on; the highlighted arm(s) show the target pattern + arrows.
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  auto snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating, "Trigger must start activating");
+  Check(snapshot.targets[0] >= 0, "Starting highlight missing");
+  if (snapshot.big)
+    Check(snapshot.targets[1] >= 0 && snapshot.targets[1] != snapshot.targets[0],
+          "Big rune must highlight two arms");
+  else
+    Check(snapshot.targets[1] == -1, "Small rune must highlight one arm");
+  Check(Glowing(engine, "rune_r_powered") && !Visible(engine, "rune_r_unpowered"),
+        "R mark must be powered while activating");
+  for (int arm = 0; arm < 5; ++arm) {
+    const bool selected = snapshot.targets[0] == arm || snapshot.targets[1] == arm;
+    Check(Visible(engine, ArmGeom(arm, "target_active")) == selected,
+          "Only highlighted arms show target_active");
+    Check(Visible(engine, ArmGeom(arm, "arrows")) == selected,
+          "Only highlighted arms show arrow flow");
+    Check(!Visible(engine, ArmGeom(arm, "padding")), "padding must stay off while activating");
+    Check(!Visible(engine, ArmGeom(arm, "target_activated")), "no hit arm yet");
+    for (int k = 0; k < 5; ++k)
+      Check(!Visible(engine, ArmGeom(arm, "progress_" + std::to_string(k))),
+            "no progress segments at display 0");
+  }
+  // Blue team colour + 6 % white mix, emission on.
+  const int mat_geom = mj_name2id(engine.Model(), mjOBJ_GEOM,
+                                  ArmGeom(snapshot.targets[0], "target_active").c_str());
+  const int mat = engine.Model()->geom_matid[mat_geom];
+  const float* rgba = engine.Model()->mat_rgba + 4 * mat;
+  Check(Near(rgba[0], 0.02 + 0.98 * 0.06, 1e-5) && Near(rgba[1], 0.12 + 0.88 * 0.06, 1e-5) &&
+            Near(rgba[2], 1.0, 1e-6) && Near(rgba[3], 1.0, 1e-6),
+        "Blue rune glow material colour wrong");
+  Check(MatEmission(engine, ArmGeom(snapshot.targets[0], "target_active")) == 1.0,
+        "Glow emission must be 1");
+
+  // Runtime pose / heading / colour edits.
+  auto settings = rune->Settings();
+  settings.center = {1.5, -0.25, 2.0};
+  settings.heading = kPi / 2;
+  settings.color = 0;
+  settings.light_whiteness = 0.5;
+  rune->Configure(settings, engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  const auto arm0 = rune->TargetCenter(0, engine.Data());
+  // heading +90 deg: face normal -X -> -Y; arm 0 (+X local) -> world +X.
+  Check(AngleNear(snapshot.heading, kPi / 2) && snapshot.color == 0, "Configure snapshot");
+  const auto face = rune->FaceNormal(engine.Data());
+  Check(Near(face[0], 0.0, 1e-6) && Near(face[1], -1.0, 1e-6) && Near(face[2], 0.0, 1e-6),
+        "Heading rotation of face normal failed");
+  Check(Near(arm0[0], 1.5 + 0.7, 1e-6) && Near(arm0[1], -0.25, 1e-6) && Near(arm0[2], 2.0, 1e-6),
+        "Heading rotation of arm positions failed");
+  const int red_geom = mj_name2id(engine.Model(), mjOBJ_GEOM,
+                                  ArmGeom(snapshot.targets[0], "target_active").c_str());
+  const int red_mat = engine.Model()->geom_matid[red_geom];
+  const float* red = engine.Model()->mat_rgba + 4 * red_mat;
+  Check(Near(red[0], 1.0, 1e-5) && Near(red[1], 0.03 + 0.97 * 0.5, 1e-5) &&
+            Near(red[2], 0.02 + 0.98 * 0.5, 1e-5),
+        "Red team colour / whiteness wrong");
+  rune->SetLightWhiteness(0.0);
+  Check(Near(engine.Model()->mat_rgba[4 * red_mat + 1], 0.03, 1e-5),
+        "SetLightWhiteness failed");
+
+  // Disabled module is parked far away and freezes while keeping its state.
+  const int mocap = engine.Model()->body_mocapid[mj_name2id(engine.Model(), mjOBJ_BODY, "rune_center")];
+  rune->SetEnabled(false, engine.Data());
+  Check(std::abs(engine.Data()->mocap_pos[3 * mocap] - 1000.0) < 1e-6,
+        "Disabled rune must be parked outside the arena");
+  const auto parked = rune->Snapshot();
+  rune->Advance(1.0, engine.Data());
+  const auto frozen = rune->Snapshot();
+  Check(frozen.state == parked.state && Near(frozen.angle, parked.angle, 1e-12),
+        "Disabled rune must freeze mechanics/rotation");
+  Check(!rune->Enabled(), "Enabled flag mismatch");
+  rune->SetEnabled(true, engine.Data());
+  Forward(engine);
+  Check(rune->Enabled() && Near(engine.Data()->mocap_pos[3 * mocap], 1.5),
+        "Re-enabling rune failed");
+  // Reset restores the startup pose/settings and inactive state.
+  rune->Reset(engine.Data());
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kInactive && snapshot.color == 1 &&
+            Near(snapshot.center[0], -2.0) && Near(snapshot.heading, 0.0),
+        "Rune reset did not restore startup settings");
+}
+
+void TestSmallRun(aim::Engine& engine) {
+  ConfigureSmall(engine);
+  auto* rune = engine.Rune();
+  rune->ResetStatistics();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  auto snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating && snapshot.big == false,
+        "Small run must start activating");
+  Check(snapshot.angle == 0.0 || Near(snapshot.angle, 0.0, 1e-9), "Initial angle expected 0");
+  Check(Near(snapshot.target_remaining, 2.5, 1e-9) && Near(snapshot.global_remaining, 20.0, 1e-9),
+        "Initial small timers wrong");
+  Check(snapshot.detection_radius == 0.150, "Small detection radius must stay 150 mm");
+
+  // Constant clockwise rotation: -pi/3 rad/s, independent of activating/blackout.
+  AdvanceRune(engine, 0.5);
+  snapshot = rune->Snapshot();
+  Check(AngleNear(snapshot.angle, -0.5 * kPi / 3, 1e-9), "Small clockwise speed wrong");
+  Check(Near(snapshot.angular_speed, -kPi / 3, 1e-9), "Small angular speed snapshot wrong");
+  Check(Near(snapshot.target_remaining, 2.0, 1e-9), "Primary timer did not tick");
+  const int first_arm = snapshot.targets[0];
+  Check(first_arm >= 0, "No small target");
+
+  // Hit 1: centre -> ring 10, arm lights up, blackout begins.
+  auto event = Hit(engine, first_arm, 0.0);
+  Check(event.rune_hit && event.rune_ring == 10 && event.rune_outcome == "accepted",
+        "Small hit 1 event wrong");
+  Check(event.rune_radial_mm == 0.0, "Radial mm wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 1 && snapshot.hits == 1 && snapshot.blackout,
+        "Small hit 1 state wrong");
+  Check(snapshot.targets[0] == -1 && snapshot.targets[1] == -1, "Blackout must clear highlights");
+  Check(snapshot.arm_hits[first_arm] == 1, "arm_hits not updated");
+  Check(snapshot.flash_arm == first_arm, "Hit flash arm not set");
+  Check(Glowing(engine, ArmGeom(first_arm, "target_activated")), "Hit arm outer ring must light");
+  Check(Glowing(engine, ArmGeom(first_arm, "legging_1")) &&
+            Glowing(engine, ArmGeom(first_arm, "legging_2")) &&
+            Glowing(engine, ArmGeom(first_arm, "legging_3")),
+        "Small hit arm must be fully lit");
+  Check(!Visible(engine, ArmGeom(first_arm, "arrows")), "Hit arm arrows off");
+  Check(!Visible(engine, ArmGeom(first_arm, "padding")), "Small hit arm padding stays off");
+  for (int arm = 0; arm < 5; ++arm)
+    if (arm != first_arm) CheckArmVisualsDark(engine, arm);
+
+  // Blackout: pending-target lights are off, but the just-hit arm keeps its hit
+  // feedback lights (Rust-style immediate acknowledgement) and R stays powered.
+  AdvanceRune(engine, 0.1);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating && snapshot.blackout,
+        "Still inside 200 ms blackout");
+  Check(Glowing(engine, "rune_r_powered"), "R stays powered during blackout");
+  Check(Glowing(engine, ArmGeom(first_arm, "target_activated")) &&
+            Glowing(engine, ArmGeom(first_arm, "legging_1")) &&
+            Glowing(engine, ArmGeom(first_arm, "legging_2")) &&
+            Glowing(engine, ArmGeom(first_arm, "legging_3")),
+        "Small hit arm must keep its activated lights through the 200 ms gap");
+  Check(!Visible(engine, ArmGeom(first_arm, "arrows")), "Arrows off for hit arm");
+  for (int arm = 0; arm < 5; ++arm)
+    if (arm != first_arm) CheckArmVisualsDark(engine, arm);
+  // Blackout ends -> next group highlights an un-hit arm; previous hit arm stays lit.
+  AdvanceRune(engine, 0.15);
+  snapshot = rune->Snapshot();
+  Check(!snapshot.blackout && snapshot.targets[0] >= 0, "New group should be highlighted");
+  const int second_arm = snapshot.targets[0];
+  Check(second_arm != first_arm, "Small rune must not re-highlight a hit arm");
+  Check(Glowing(engine, ArmGeom(first_arm, "target_activated")) &&
+            Glowing(engine, ArmGeom(first_arm, "legging_1")),
+        "Previously hit arm must stay lit");
+  Check(Glowing(engine, ArmGeom(second_arm, "target_active")) &&
+            Glowing(engine, ArmGeom(second_arm, "arrows")),
+        "New highlighted arm must light its target pattern and arrows");
+  Check(snapshot.target_remaining > 2.39 && snapshot.target_remaining <= 2.5 + 1e-9,
+        "New group timer must reset to 2.5 s");
+
+  // Hit 2: 50 mm -> ring 7 (ceil(50/15)=4 -> 7).
+  event = Hit(engine, second_arm, 50.0);
+  Check(event.rune_hit && event.rune_ring == 7, "Ring 7 mapping wrong");
+  AdvanceRune(engine, aim::RuneTarget::kBlackout + 0.06);
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 2 && snapshot.hits == 2, "Progress after 2 groups");
+
+  // Hit 3: 16 mm -> ring 9; Hit 4: 150 mm -> ring 1; Hit 5: 149 mm -> ring 1.
+  event = Hit(engine, snapshot.targets[0], 16.0);
+  Check(event.rune_hit && event.rune_ring == 9, "Ring 9 mapping wrong");
+  AdvanceRune(engine, aim::RuneTarget::kBlackout + 0.06);
+  event = Hit(engine, rune->Snapshot().targets[0], 150.0);
+  Check(event.rune_hit && event.rune_ring == 1, "Ring 1 boundary mapping wrong");
+  AdvanceRune(engine, aim::RuneTarget::kBlackout + 0.06);
+  event = Hit(engine, rune->Snapshot().targets[0], 149.0);
+  Check(event.rune_hit && event.rune_ring == 1 && event.rune_outcome == "activated",
+        "Final small hit should activate");
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivated && snapshot.progress == 5,
+        "Small run should be activated after five groups");
+  Check(snapshot.hits == 5 && snapshot.rings.size() == 5, "Small hit count/ring history wrong");
+  const std::vector<int> expected_rings = {10, 7, 9, 1, 1};
+  Check(snapshot.rings == expected_rings, "Small ring history wrong");
+  Check(snapshot.activation_count == 0, "Small rune must not increase big activation count");
+  Check(snapshot.total_activations == 1, "Total activation count wrong");
+  Check(Near(snapshot.gain_duration, 45.0) && snapshot.defense_percent == 25 &&
+            snapshot.experience == 1200 && snapshot.attack_percent == 0 &&
+            snapshot.cooling_multiplier == 0,
+        "Small rune gain table wrong");
+  Check(snapshot.targets[0] == -1 && snapshot.targets[1] == -1, "Activated clears highlights");
+  Check(snapshot.flash_arm == -1, "Flash must be cleared on activation");
+  CheckActivatedVisuals(engine);
+  Check(snapshot.accepted_hits == 5 && snapshot.contacts == 5 && snapshot.rejected_hits == 0 &&
+            Near(snapshot.hit_rate, 1.0),
+        "Rune hit statistics wrong");
+  for (int arm = 0; arm < 5; ++arm) Check(snapshot.plate_hits[arm] == 1, "Per-arm plate hits wrong");
+
+  // Activated hold (0.6 s in the fixture): still activated at 0.5 s, inactive by 0.7 s.
+  AdvanceRune(engine, 0.5);
+  Check(rune->Snapshot().state == aim::RuneState::kActivated, "Activated hold ended too early");
+  AdvanceRune(engine, 0.2);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kInactive, "Activated hold did not end");
+  Check(snapshot.progress == 0 && snapshot.hits == 0, "Inactive must clear progress");
+  Check(snapshot.last_outcome == "activated", "Last outcome should remain activated");
+  CheckAllArmsDark(engine);
+  // auto_start is false in the fixture: the rune stays inactive until triggered.
+  AdvanceRune(engine, 1.0);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "auto_start=false must stay inactive");
+
+  // ResetStatistics clears rune counters without touching mechanics.
+  rune->ResetStatistics();
+  snapshot = rune->Snapshot();
+  Check(snapshot.contacts == 0 && snapshot.accepted_hits == 0 && snapshot.rejected_hits == 0 &&
+            snapshot.plate_hits[0] == 0 && snapshot.hit_rate == 0.0,
+        "Rune ResetStatistics failed");
+  Check(snapshot.state == aim::RuneState::kInactive, "Statistics reset must not reset state");
+}
+
+void TestSmallFailures(aim::Engine& engine) {
+  ConfigureSmall(engine);
+  auto* rune = engine.Rune();
+  rune->ResetStatistics();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  auto snapshot = rune->Snapshot();
+  const int good = snapshot.targets[0];
+  const int bad = NonHighlightedArm(snapshot);
+  Check(bad >= 0, "No non-highlighted arm");
+
+  // Wrong arm (strict): contract rejects and fails the activation.
+  auto event = Hit(engine, bad, 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade" && event.rune_ring == 0,
+        "Wrong-arm event wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kFailed && snapshot.last_outcome == "wrong_blade",
+        "Strict wrong-arm hit must fail the activation");
+  Check(snapshot.progress == 0 && snapshot.hits == 0 && snapshot.rejected_hits == 1 &&
+            snapshot.contacts == 1,
+        "Wrong-arm stats/state wrong");
+  CheckAllArmsDark(engine);
+  Check(!Visible(engine, "rune_r_powered") && Visible(engine, "rune_r_unpowered"),
+        "Failed state must power R off");
+  AdvanceRune(engine, 0.2);
+  Check(rune->Snapshot().state == aim::RuneState::kFailed, "failed_hold too short");
+  AdvanceRune(engine, 0.15);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "Failed state must recover to inactive");
+
+  // Primary 2.5 s timeout.
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  AdvanceRune(engine, 2.49);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating, "Timed out before 2.5 s");
+  Check(Near(snapshot.target_remaining, 0.01, 1e-9), "Primary remaining wrong");
+  AdvanceRune(engine, 0.02);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kFailed && snapshot.last_outcome == "target_timeout",
+        "2.5 s timeout must fail with target_timeout");
+  AdvanceRune(engine, 0.35);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "Timeout recovery failed");
+
+  // Outside emission radius: rejected, no failure, highlights stay.
+  rune->ResetStatistics();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  event = Hit(engine, snapshot.targets[0], 151.0);
+  Check(!event.rune_hit && event.rune_outcome == "outside_detection" && event.rune_ring == 0,
+        "Outside-detection event wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating && snapshot.targets[0] >= 0 &&
+            snapshot.rejected_hits == 1 && snapshot.contacts == 1,
+        "Outside-detection must be rejected without failing");
+  // Backside contact: ignored, not counted.
+  {
+    const int arm = snapshot.targets[0];
+    const auto center = rune->TargetCenter(arm, engine.Data());
+    const auto normal = rune->TargetNormal(arm, engine.Data());
+    aim::HitEvent back;
+    back.shot_id = ++shot_counter;
+    back.target_type = "rune";
+    back.rune_index = arm;
+    back.position = {center[0] + normal[0] * 0.005, center[1] + normal[1] * 0.005,
+                     center[2] + normal[2] * 0.005};
+    back.velocity = {normal[0] * 25.0, normal[1] * 25.0, normal[2] * 25.0};
+    rune->HandleContact(back, engine.Data());
+    Check(!back.rune_hit && back.rune_outcome == "backside", "Backside contact must be ignored");
+    snapshot = rune->Snapshot();
+    Check(snapshot.contacts == 1 && snapshot.rejected_hits == 1 && snapshot.state == aim::RuneState::kActivating,
+          "Backside contact must not change rune state/statistics");
+  }
+  // Hit during blackout: strict rules treat it as wrong target -> failure.
+  event = Hit(engine, snapshot.targets[0], 0.0);
+  Check(event.rune_hit, "Highlighted hit should be accepted");
+  AdvanceRune(engine, 0.05);
+  Check(rune->Snapshot().blackout, "Expected blackout");
+  event = Hit(engine, rune->Snapshot().targets[0] >= 0 ? rune->Snapshot().targets[0] : good, 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade", "Blackout hit must be wrong_blade");
+  Check(rune->Snapshot().state == aim::RuneState::kFailed, "Blackout hit must fail under strict rules");
+
+  // Four-hit state then wrong hit on a previously hit arm -> failure (non-highlighted).
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  for (int i = 0; i < 4; ++i) SmallHitAndSettle(engine, 0.0);
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 4 && snapshot.state == aim::RuneState::kActivating, "Setup 4 groups");
+  int hit_arm = -1;
+  for (int arm = 0; arm < 5; ++arm)
+    if (snapshot.arm_hits[arm] > 0 && snapshot.targets[0] != arm) hit_arm = arm;
+  event = Hit(engine, hit_arm, 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade", "Re-hitting a lit arm is wrong");
+  Check(rune->Snapshot().state == aim::RuneState::kFailed && rune->Snapshot().progress == 0,
+        "Wrong re-hit must fail and reset progress");
+
+  // Inactive contacts are ignored but counted as rejected.
+  rune->Reset(engine.Data());
+  rune->ResetStatistics();
+  Forward(engine);
+  event = Hit(engine, 0, 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "inactive", "Inactive contact outcome wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.contacts == 1 && snapshot.rejected_hits == 1 && snapshot.accepted_hits == 0,
+        "Inactive contact stats wrong");
+}
+
+void TestForgivingWrongHits(aim::Engine& base) {
+  auto config = base.GetConfig();
+  config.rune_wrong_hit_fails = false;
+  config.rune_mode = "small";
+  config.rune_auto_start = false;
+  aim::Engine engine(config);
+  auto* rune = engine.Rune();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  const auto snapshot = rune->Snapshot();
+  const int bad = NonHighlightedArm(snapshot);
+  const auto event = Hit(engine, bad, 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade", "Forgiving wrong-arm event wrong");
+  const auto after = rune->Snapshot();
+  Check(after.state == aim::RuneState::kActivating && after.targets == snapshot.targets,
+        "Forgiving mode must keep the activation alive");
+  Check(after.progress == 0 && after.hits == 0 && after.rejected_hits == 1,
+        "Forgiving wrong hit must not count as a hit");
+  const auto good = Hit(engine, after.targets[0], 0.0);
+  Check(good.rune_hit && good.rune_outcome == "accepted", "Forgiving mode must still accept good hit");
+}
+
+void TestBigRun(aim::Engine& engine) {
+  ConfigureBig(engine);
+  auto* rune = engine.Rune();
+  rune->Reset(engine.Data());  // startup config is big in the fixture
+  rune->ResetStatistics();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  auto snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating && snapshot.big, "Big run must start");
+  Check(snapshot.targets[0] >= 0 && snapshot.targets[1] >= 0 &&
+            snapshot.targets[0] != snapshot.targets[1],
+        "Big run must highlight two distinct arms");
+  Check(snapshot.detection_radius == 150.0 / 1000.0, "Big first-run detection radius");
+  Check(snapshot.big_amplitude >= 0.780 && snapshot.big_amplitude <= 1.045,
+        "a out of [0.780,1.045]");
+  Check(snapshot.big_omega >= 1.884 && snapshot.big_omega <= 2.000, "omega out of [1.884,2.000]");
+  const double a = snapshot.big_amplitude;
+  const double omega = snapshot.big_omega;
+  const double b = 2.090 - a;
+  Check(Near(snapshot.angular_speed, -(a * std::sin(0.0) + b), 1e-9),
+        "Big rune activating speed at t=0 wrong");
+  // Exact analytic integration: angle(t) = dir*(b*t + a/omega*(1-cos(omega*t))).
+  for (int step = 1; step <= 25; ++step) {
+    AdvanceRune(engine, 0.02);
+    snapshot = rune->Snapshot();
+    const double t = 0.02 * step;
+    const double expected_angle = -(b * t + (a / omega) * (1.0 - std::cos(omega * t)));
+    Check(AngleNear(snapshot.angle, expected_angle, 1e-7),
+          "Big rune analytic angle integral mismatch");
+    Check(Near(snapshot.angular_speed, -(a * std::sin(omega * t) + b), 1e-7),
+          "Big rune speed formula mismatch");
+    Check(Near(snapshot.activating_time, t, 1e-9), "activating_time mismatch");
+  }
+  Check(snapshot.angular_speed <= 1e-9, "Clockwise big rune speed must be negative");
+
+  // Group 1: first hit at 30 mm -> ring 9; secondary 1 s window; progress light lag.
+  const int group1_second = snapshot.targets[1];
+  auto event = Hit(engine, snapshot.targets[0], 30.0);
+  Check(event.rune_hit && event.rune_ring == 9 && event.rune_outcome == "accepted",
+        "Big first hit wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 1 && snapshot.hits == 1 && snapshot.secondary_remaining > 0.99,
+        "Big first hit state wrong");
+  Check(snapshot.display_progress == 0, "Progress light must lag during secondary window");
+  Check(RemainingTarget(snapshot) == group1_second,
+        "Remaining target must stay highlighted during secondary window");
+  Check(snapshot.target_remaining == 0.0, "Primary timer stops after first hit");
+  int first_arm = -1;
+  for (int arm = 0; arm < 5; ++arm)
+    if (snapshot.arm_hits[arm] > 0) first_arm = arm;
+  Check(first_arm >= 0 && snapshot.flash_arm == first_arm, "First-hit arm / flash wrong");
+  const int second_arm = RemainingTarget(snapshot);
+  Check(Glowing(engine, ArmGeom(first_arm, "target_activated")),
+        "Big hit arm must flash an outer ring");
+  Check(Glowing(engine, ArmGeom(first_arm, "legging_1")), "Big hit arm V frame must light");
+  Check(!Visible(engine, ArmGeom(first_arm, "legging_2")) &&
+            !Visible(engine, ArmGeom(first_arm, "legging_3")),
+        "Big hit arm lights only legging_1");
+  Check(Glowing(engine, ArmGeom(second_arm, "target_active")) &&
+            Glowing(engine, ArmGeom(second_arm, "arrows")),
+        "Remaining target must keep pattern and arrows");
+  for (int k = 0; k < 5; ++k)
+    Check(!Visible(engine, ArmGeom(first_arm, "progress_" + std::to_string(k))),
+          "No progress segments while display progress is 0");
+  AdvanceRune(engine, 0.2);
+  snapshot = rune->Snapshot();
+  Check(snapshot.flash_arm == -1, "Hit flash must end after 0.15 s");
+  Check(!Visible(engine, ArmGeom(first_arm, "target_activated")),
+        "Big hit arm target must go dark after flash");
+  Check(Glowing(engine, ArmGeom(first_arm, "legging_1")), "V frame stays lit after flash");
+  Check(Near(snapshot.secondary_remaining, 0.8, 1e-9), "Secondary timer tick wrong");
+
+  // Second hit within 1 s: 16 mm -> ring 9. Then 200 ms blackout, progress lights advance.
+  event = Hit(engine, second_arm, 16.0);
+  Check(event.rune_hit && event.rune_ring == 9 && event.rune_outcome == "accepted",
+        "Big second hit wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 1 && snapshot.hits == 2 && snapshot.blackout,
+        "Big second hit must blackout before next group");
+  Check(Glowing(engine, ArmGeom(first_arm, "legging_1")) &&
+            Glowing(engine, ArmGeom(second_arm, "legging_1")),
+        "Big hit arms keep their V-frame feedback through the 200 ms gap");
+  Check(!Visible(engine, ArmGeom(first_arm, "arrows")) &&
+            !Visible(engine, ArmGeom(second_arm, "arrows")),
+        "Blackout clears pending arrows");
+  for (int arm = 0; arm < 5; ++arm)
+    for (int k = 0; k < 5; ++k)
+      Check(!Visible(engine, ArmGeom(arm, "progress_" + std::to_string(k))),
+            "Blackout hides progress segments");
+  AdvanceRune(engine, 0.1);
+  Check(rune->Snapshot().blackout, "Blackout still on at 0.1 s");
+  AdvanceRune(engine, 0.15);
+  snapshot = rune->Snapshot();
+  Check(!snapshot.blackout && snapshot.progress == 1 && snapshot.display_progress == 1 &&
+            snapshot.targets[0] >= 0 && snapshot.targets[1] >= 0,
+        "Next big group should start with progress 1/5");
+  for (int arm = 0; arm < 5; ++arm) {
+    const bool selected = snapshot.targets[0] == arm || snapshot.targets[1] == arm;
+    Check(Visible(engine, ArmGeom(arm, "progress_0")) == !selected,
+          "Progress segment 0 visible on non-highlighted arms only");
+    for (int k = 1; k < 5; ++k)
+      Check(!Visible(engine, ArmGeom(arm, "progress_" + std::to_string(k))),
+            "Only progress_0 should be lit at 1/5");
+    Check(Visible(engine, ArmGeom(arm, "target_active")) == selected, "Highlight pattern");
+    Check(Visible(engine, ArmGeom(arm, "arrows")) == selected, "Highlight arrows");
+  }
+  // A hit arm stays lit (V frame) unless it is re-highlighted in this group: then it
+  // shows the pending target pattern + arrows and its history lights are off.
+  for (int arm : {first_arm, second_arm}) {
+    const bool selected = snapshot.targets[0] == arm || snapshot.targets[1] == arm;
+    Check(Glowing(engine, ArmGeom(arm, "legging_1")) == !selected,
+          "Re-highlighted hit arm V frame rule wrong");
+    if (selected)
+      Check(Glowing(engine, ArmGeom(arm, "target_active")) &&
+                Glowing(engine, ArmGeom(arm, "arrows")),
+            "Re-highlighted hit arm must show target pattern + arrows");
+  }
+
+  // Group 2: first hit 100 mm -> ring 4, then let the 1 s secondary window expire.
+  event = Hit(engine, snapshot.targets[0], 100.0);
+  Check(event.rune_hit && event.rune_ring == 4, "Ring 4 mapping at 100 mm wrong");
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 2 && snapshot.hits == 3 && snapshot.display_progress == 1,
+        "Big second group first hit state wrong");
+  AdvanceRune(engine, 0.5);
+  Check(rune->Snapshot().secondary_remaining > 0.49 &&
+            rune->Snapshot().state == aim::RuneState::kActivating,
+        "Secondary window must still be open at 0.5 s");
+  AdvanceRune(engine, 0.6);
+  snapshot = rune->Snapshot();
+  Check(snapshot.blackout && snapshot.progress == 2 && snapshot.hits == 3,
+        "Secondary expiry must move to next group with only the first hit counted");
+  AdvanceRune(engine, 0.25);
+  snapshot = rune->Snapshot();
+  Check(!snapshot.blackout && snapshot.display_progress == 2, "Group 3 should start at 2/5");
+
+  // Groups 3 and 4: both hits, centre -> ring 10 each.
+  BigHitPair(engine, 0.0, 0.0);
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 3 && snapshot.hits == 5 && !snapshot.blackout,
+        "After group 3");
+  BigHitPair(engine, 0.0, 0.0);
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 4 && snapshot.hits == 7 && snapshot.display_progress == 4,
+        "After group 4");
+
+  // Group 5: first hit -> progress 5, display still 4/5; the 1 s window is still given.
+  const int fifth_second = snapshot.targets[1];
+  event = Hit(engine, snapshot.targets[0], 0.0);
+  Check(event.rune_hit && event.rune_outcome == "accepted", "Fifth group first hit");
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating && snapshot.progress == 5 &&
+            snapshot.hits == 8 && snapshot.display_progress == 4,
+        "Fifth group must still wait for its 1 s second-hit window");
+  Check(RemainingTarget(snapshot) == fifth_second && snapshot.secondary_remaining > 0.99,
+        "Fifth group remaining target/window wrong");
+  for (int arm = 0; arm < 5; ++arm) {
+    const bool selected = snapshot.targets[0] == arm || snapshot.targets[1] == arm;
+    Check(Visible(engine, ArmGeom(arm, "progress_3")) == !selected,
+          "At 4/5 progress segments 0..3 are lit on non-highlighted arms");
+    Check(!Visible(engine, ArmGeom(arm, "progress_4")), "progress_4 stays off at 4/5");
+  }
+  event = Hit(engine, fifth_second, 0.0);
+  Check(event.rune_hit && event.rune_ring == 10 && event.rune_outcome == "activated",
+        "Tenth hit should activate the big rune");
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivated && snapshot.progress == 5,
+        "Big rune activated after 5 groups");
+  Check(snapshot.hits == 9 && snapshot.rings.size() == 9, "Big hit count (9) wrong");
+  Check(snapshot.activation_count == 1 && snapshot.total_activations == 1,
+        "Big cumulative activation count wrong");
+  // Rings: 9, 9, 4, 10, 10, 10, 10, 10, 10 -> average 82/9 = 9.111 -> 300/50/5x, 9 hits -> 50 s.
+  Check(Near(snapshot.average_ring, 82.0 / 9.0, 1e-9), "Average ring wrong");
+  Check(snapshot.attack_percent == 300 && snapshot.defense_percent == 50 &&
+            snapshot.cooling_multiplier == 5 && snapshot.experience == 750 &&
+            Near(snapshot.gain_duration, 50.0),
+        "Big gain table wrong (avg 9.11, 9 hits)");
+  Check(Near(snapshot.detection_radius, 0.105, 1e-9),
+        "Detection radius must shrink to 105 mm after first big activation");
+  CheckActivatedVisuals(engine);
+  Check(snapshot.accepted_hits == 9 && snapshot.contacts == 9 && snapshot.rejected_hits == 0 &&
+            Near(snapshot.hit_rate, 1.0),
+        "Big hit statistics wrong");
+
+  // Hold ends -> inactive, cumulative count survives; next run uses the 105 mm radius.
+  AdvanceRune(engine, 0.5);
+  Check(rune->Snapshot().state == aim::RuneState::kActivated, "Big hold ended too early");
+  AdvanceRune(engine, 0.2);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kInactive && snapshot.activation_count == 1 &&
+            Near(snapshot.detection_radius, 0.105, 1e-9),
+        "Big activation count must survive hold->inactive");
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(Near(snapshot.detection_radius, 0.105, 1e-9) &&
+            snapshot.activation_count == 1,
+        "Second big run must keep the 105 mm radius");
+  // 110 mm is outside the shrunk radius: rejected, no failure, no wrong_blade.
+  event = Hit(engine, snapshot.targets[0], 110.0);
+  Check(!event.rune_hit && event.rune_outcome == "outside_detection",
+        "Shrunk radius must reject 110 mm as outside_detection");
+  Check(rune->Snapshot().state == aim::RuneState::kActivating &&
+            rune->Snapshot().targets == snapshot.targets,
+        "Outside-detection must not fail the run");
+  // 105 mm -> ring 4 (ceil(105/15)=7 -> 4).
+  event = Hit(engine, snapshot.targets[0], 105.0);
+  Check(event.rune_hit && event.rune_ring == 4, "105 mm -> ring 4 mapping wrong");
+  // Fail the rest of this run; wrong hit at 0 mm on a non-highlighted arm.
+  auto failed = rune->Snapshot();
+  event = Hit(engine, NonHighlightedArm(failed), 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade", "Wrong arm after shrink");
+  Check(rune->Snapshot().state == aim::RuneState::kFailed, "Strict wrong hit must fail big run");
+  AdvanceRune(engine, 0.4);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "Big failure recovery");
+  Check(rune->Snapshot().activation_count == 1, "Failure must not change cumulative count");
+
+  // Third run -> second successful activation shrinks to 60 mm.
+  rune->ResetStatistics();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  for (int group = 0; group < 4; ++group) BigHitPair(engine, 0.0, 0.0);
+  BigHitPair(engine, 0.0, 0.0);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivated && snapshot.activation_count == 2,
+        "Second big activation should increment cumulative count to 2");
+  Check(Near(snapshot.detection_radius, 0.060, 1e-9),
+        "Detection radius must shrink to 60 mm after second big activation");
+  Check(snapshot.hits == 10 && snapshot.rings.size() == 10, "Ten-hit run expected");
+  Check(Near(snapshot.average_ring, 10.0) && Near(snapshot.gain_duration, 60.0) &&
+            snapshot.attack_percent == 300 && snapshot.defense_percent == 50 &&
+            snapshot.cooling_multiplier == 5,
+        "Ten-hit gain table wrong");
+  AdvanceRune(engine, 0.7);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "Second activation hold");
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(Near(snapshot.detection_radius, 0.060, 1e-9), "60 mm radius on third run");
+  event = Hit(engine, snapshot.targets[0], 70.0);
+  Check(!event.rune_hit && event.rune_outcome == "outside_detection",
+        "70 mm must be outside the 60 mm radius");
+  event = Hit(engine, snapshot.targets[0], 60.0);
+  Check(event.rune_hit && event.rune_ring == 7, "60 mm -> ring 7 mapping wrong");
+}
+
+void TestBigTimingAndEdges(aim::Engine& engine) {
+  // Fixture starts at startup config -> big mode; reset first.
+  engine.Rune()->Reset(engine.Data());
+  auto* rune = engine.Rune();
+  auto snapshot = rune->Snapshot();
+  Check(snapshot.big && snapshot.state == aim::RuneState::kInactive &&
+            snapshot.activation_count == 0,
+        "TestBigTimingAndEdges fixture assumptions");
+
+  // Fifth group without a second hit: 1 s secondary window then direct activation.
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  for (int group = 0; group < 4; ++group) BigHitPair(engine, 0.0, 0.0);
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 4 && snapshot.hits == 8, "Setup for 9-hit run");
+  const auto first_event = Hit(engine, snapshot.targets[0], 50.0);  // ring 7
+  Check(first_event.rune_hit, "Fifth group first hit");
+  snapshot = rune->Snapshot();
+  Check(snapshot.progress == 5 && snapshot.hits == 9 && snapshot.display_progress == 4 &&
+            snapshot.state == aim::RuneState::kActivating,
+        "Fifth group first hit must wait for secondary window");
+  AdvanceRune(engine, 0.9);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivating &&
+            Near(snapshot.secondary_remaining, 0.1, 1e-9),
+        "Still inside fifth-group secondary window at 0.9 s");
+  AdvanceRune(engine, 0.15);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivated && snapshot.hits == 9,
+        "Fifth group must activate after its 1 s window expires");
+  // Rings: 10,10,10,10,10,10,10,10,7 -> average 87/9 = 9.667 -> 300/50/5x, 9 hits -> 50 s.
+  Check(Near(snapshot.average_ring, 87.0 / 9.0, 1e-9) && snapshot.attack_percent == 300 &&
+            snapshot.defense_percent == 50 && snapshot.cooling_multiplier == 5 &&
+            Near(snapshot.gain_duration, 50.0),
+        "9-hit gain table wrong");
+  Check(snapshot.activation_count == 1, "Fifth-group 9-hit run should count one activation");
+
+  // 5-hit run (no second hits): average 7.0 -> 150/25/2x, duration 30 s.
+  rune->Reset(engine.Data());
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  for (int group = 0; group < 5; ++group) {
+    snapshot = rune->Snapshot();
+    Check(snapshot.state == aim::RuneState::kActivating && !snapshot.blackout, "Focus group");
+    const auto event = Hit(engine, snapshot.targets[0], 50.0);  // ring 7
+    Check(event.rune_hit, "5-hit run first hit");
+    if (rune->Snapshot().state == aim::RuneState::kActivating) {
+      AdvanceRune(engine, aim::RuneTarget::kSecondaryWindow + 0.06);
+      if (rune->Snapshot().state == aim::RuneState::kActivating)
+        AdvanceRune(engine, aim::RuneTarget::kBlackout + 0.06);
+    }
+  }
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivated && snapshot.hits == 5,
+        "5-hit run should activate after five first hits");
+  Check(Near(snapshot.average_ring, 7.0, 1e-9) && Near(snapshot.gain_duration, 30.0) &&
+            snapshot.attack_percent == 150 && snapshot.defense_percent == 25 &&
+            snapshot.cooling_multiplier == 2 && snapshot.experience == 750,
+        "5-hit / average-7 gain table wrong (expect 30 s, 150/25/2x)");
+
+  // Faults: big wrong arm, big blackout hit, big primary timeout.
+  rune->Reset(engine.Data());
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  auto event = Hit(engine, NonHighlightedArm(snapshot), 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade" &&
+            rune->Snapshot().state == aim::RuneState::kFailed,
+        "Big wrong arm must fail");
+  AdvanceRune(engine, 0.4);
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  event = Hit(engine, snapshot.targets[0], 0.0);
+  Check(event.rune_hit, "Big first hit for blackout test");
+  event = Hit(engine, snapshot.targets[1], 0.0);
+  Check(event.rune_hit && rune->Snapshot().blackout, "Big second hit starts blackout");
+  AdvanceRune(engine, 0.05);
+  event = Hit(engine, 0, 0.0);
+  Check(!event.rune_hit && event.rune_outcome == "wrong_blade" &&
+            rune->Snapshot().state == aim::RuneState::kFailed,
+        "Big blackout hit must fail under strict rules");
+  AdvanceRune(engine, 0.4);
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  AdvanceRune(engine, 2.51);
+  Check(rune->Snapshot().state == aim::RuneState::kFailed &&
+            rune->Snapshot().last_outcome == "target_timeout",
+        "Big primary timeout must fail");
+
+  // Practice-only live direction edit during a big activation: the analytic integral is
+  // rebased, so the rotor angle stays continuous and new sine parameters are drawn.
+  rune->Reset(engine.Data());
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  AdvanceRune(engine, 0.4);
+  const auto before_flip = rune->Snapshot();
+  auto flipped = rune->Settings();
+  flipped.direction = -flipped.direction;
+  rune->Configure(flipped, engine.Data());
+  Forward(engine);
+  const auto after_flip = rune->Snapshot();
+  Check(after_flip.state == aim::RuneState::kActivating &&
+            AngleNear(after_flip.angle, before_flip.angle, 1e-9) &&
+            after_flip.direction == -before_flip.direction,
+        "Live big-rune direction edit must keep angle continuous");
+  Check(after_flip.big_amplitude >= 0.780 && after_flip.big_amplitude <= 1.045 &&
+            after_flip.big_omega >= 1.884 && after_flip.big_omega <= 2.000,
+        "Live direction edit must redraw valid sine parameters");
+  const double b = 2.090 - after_flip.big_amplitude;
+  Check(Near(after_flip.angular_speed, after_flip.direction * b, 1e-9),
+        "Live direction edit must restart the sine at t=0 with the new sign");
+  AdvanceRune(engine, 0.2);
+  Check(rune->Snapshot().direction == after_flip.direction &&
+            rune->Snapshot().state == aim::RuneState::kActivating,
+        "Rune must keep the edited direction and keep running");
+
+  // Global 20 s window: safety-net branch (normal play finishes in <= 18.3 s).
+  rune->Reset(engine.Data());
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  rune->Advance(20.5, engine.Data());  // single large step exercises the deadline branch
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kFailed && snapshot.last_outcome == "global_timeout",
+        "Global 20 s timeout must fail with global_timeout");
+}
+
+void TestAutoStartAndTrigger(aim::Engine& base) {
+  auto config = base.GetConfig();
+  config.rune_mode = "small";
+  config.rune_auto_start = true;
+  config.rune_inactive_delay = 0.2;
+  config.rune_activated_hold = 0.25;
+  config.rune_failed_hold = 0.25;
+  config.rune_direction = "cw";
+  aim::Engine engine(config);
+  auto* rune = engine.Rune();
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "auto_start starts inactive");
+  AdvanceRune(engine, 0.1);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "auto_start delay not elapsed");
+  AdvanceRune(engine, 0.15);
+  Check(rune->Snapshot().state == aim::RuneState::kActivating, "auto_start should activate");
+  // Trigger restarts from group 1 and keeps state; also works when already activating.
+  AdvanceRune(engine, 0.5);
+  const auto before = rune->Snapshot();
+  Check(before.target_remaining < 2.0, "Timer should have advanced");
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  auto after = rune->Snapshot();
+  Check(after.state == aim::RuneState::kActivating &&
+            Near(after.target_remaining, 2.5, 1e-9),
+        "Trigger must restart the 2.5 s window");
+  // Fail -> failed hold -> inactive -> auto starts again.
+  const int bad = NonHighlightedArm(after);
+  Hit(engine, bad, 0.0);
+  Check(rune->Snapshot().state == aim::RuneState::kFailed, "Auto-start failure setup");
+  AdvanceRune(engine, 0.2);
+  Check(rune->Snapshot().state == aim::RuneState::kFailed, "failed_hold not elapsed");
+  AdvanceRune(engine, 0.1);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "failed -> inactive");
+  AdvanceRune(engine, 0.10);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "inactive delay after recovery");
+  AdvanceRune(engine, 0.10);
+  Check(rune->Snapshot().state == aim::RuneState::kActivating,
+        "auto_start did not restart after failure recovery");
+
+  // Complete a small run, hold, then auto start again.
+  for (int i = 0; i < 5; ++i) SmallHitAndSettle(engine, 0.0);
+  Check(rune->Snapshot().state == aim::RuneState::kActivated, "auto run activated");
+  AdvanceRune(engine, 0.2);
+  Check(rune->Snapshot().state == aim::RuneState::kActivated, "activated_hold not elapsed");
+  AdvanceRune(engine, 0.1);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "activated hold -> inactive");
+  AdvanceRune(engine, 0.10);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "inactive delay");
+  AdvanceRune(engine, 0.10);
+  Check(rune->Snapshot().state == aim::RuneState::kActivating, "auto_start after activation");
+
+  // Mailbox trigger (UI button / /sim/rune_trigger path through Engine::Step).
+  rune->Reset(engine.Data());
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "Reset to inactive");
+  engine.Mailbox().RequestRuneTrigger();
+  engine.Step();
+  Check(rune->Snapshot().state == aim::RuneState::kActivating,
+        "Mailbox trigger must start the rune inside Engine::Step");
+  Forward(engine);
+}
+
+void TestRuleDurationHold(aim::Engine& base) {
+  auto config = base.GetConfig();
+  config.rune_mode = "small";
+  config.rune_auto_start = false;
+  config.rune_activated_hold = 0.0;  // use rule gain duration (45 s for small)
+  config.rune_direction = "cw";
+  aim::Engine engine(config);
+  auto* rune = engine.Rune();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  for (int i = 0; i < 5; ++i) SmallHitAndSettle(engine, 0.0);
+  auto snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kActivated && Near(snapshot.gain_duration, 45.0),
+        "Small rule-duration run setup");
+  AdvanceRune(engine, 44.0, 0.5);
+  Check(rune->Snapshot().state == aim::RuneState::kActivated, "Rule hold ended before 45 s");
+  AdvanceRune(engine, 1.5, 0.5);
+  Check(rune->Snapshot().state == aim::RuneState::kInactive, "Rule hold did not end at 45 s");
+}
+
+void TestDetectionRadiusConfig(aim::Engine& base) {
+  for (int count : {1, 2}) {
+    auto config = base.GetConfig();
+    config.rune_mode = "big";
+    config.rune_auto_start = false;
+    config.rune_activation_count = count;
+    config.rune_direction = "cw";
+    config.rune_wrong_hit_fails = true;
+    aim::Engine engine(config);
+    auto* rune = engine.Rune();
+    auto snapshot = rune->Snapshot();
+    const double expected_radius = count == 1 ? 0.105 : 0.060;
+    Check(Near(snapshot.detection_radius, expected_radius, 1e-9),
+          "Configured detection radius wrong");
+    Check(snapshot.activation_count == count, "Configured activation count wrong");
+    rune->Trigger(engine.Data());
+    Forward(engine);
+    snapshot = rune->Snapshot();
+    // Ordering: outside_detection wins over wrong_blade on a non-highlighted arm.
+    const int bad = NonHighlightedArm(snapshot);
+    auto event = Hit(engine, bad, (count == 1 ? 110.0 : 70.0));
+    Check(!event.rune_hit && event.rune_outcome == "outside_detection",
+          "Outside radius must be outside_detection even on an unlit arm");
+    Check(rune->Snapshot().state == aim::RuneState::kActivating, "Outside must not fail");
+    // Just inside the boundary gives ring 4 (105 mm) / ring 7 (60 mm).
+    event = Hit(engine, snapshot.targets[0], count == 1 ? 105.0 : 60.0);
+    Check(event.rune_hit && event.rune_ring == (count == 1 ? 4 : 7),
+          "Shrunk-radius boundary ring wrong");
+    // One millimetre beyond is rejected.
+    event = Hit(engine, snapshot.targets[0], count == 1 ? 106.0 : 61.0);
+    Check(!event.rune_hit && event.rune_outcome == "outside_detection",
+          "Shrunk radius + 1 mm must be outside");
+  }
+}
+
+void TestDeterminism(aim::Engine& base) {
+  auto config = base.GetConfig();
+  config.rune_mode = "big";
+  config.rune_direction = "random";
+  config.rune_seed = 4242;
+  config.rune_auto_start = false;
+  aim::Engine first(config);
+  aim::Engine second(config);
+  for (auto* engine : {&first, &second}) {
+    engine->Rune()->Trigger(engine->Data());
+    Forward(*engine);
+  }
+  const auto a = first.Rune()->Snapshot();
+  const auto b = second.Rune()->Snapshot();
+  Check(a.direction == b.direction && a.targets == b.targets &&
+            Near(a.big_amplitude, b.big_amplitude, 1e-12) &&
+            Near(a.big_omega, b.big_omega, 1e-12),
+        "Seeded rune randomness must be reproducible");
+  AdvanceRune(first, 0.5);
+  AdvanceRune(second, 0.5);
+  Check(Near(first.Rune()->Snapshot().angle, second.Rune()->Snapshot().angle, 1e-12),
+        "Seeded rotation must be reproducible");
+}
+
+// End-to-end projectile contact: real 17 mm sphere hits the rotating target hitbox.
+void TestProjectileHit(aim::Engine& base) {
+  auto config = base.GetConfig();
+  config.rune_mode = "small";
+  config.rune_auto_start = false;
+  config.rune_direction = "cw";
+  config.rune_seed = 7;
+  config.rune_x = -2.0;
+  config.rune_y = 0.0;
+  config.rune_z = 2.0;
+  config.rune_initial_angle = 0.0;
+  config.projectile_pool_size = 8;
+  aim::Engine engine(config);
+  auto* rune = engine.Rune();
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  auto snapshot = rune->Snapshot();
+  const int highlighted = snapshot.targets[0];
+  const auto center = rune->TargetCenter(highlighted, engine.Data());
+  const auto normal = rune->TargetNormal(highlighted, engine.Data());
+
+  aim::ProjectilePool pool(config, engine.Model());
+  pool.Reset(engine.Data());
+  pool.SetHitCallback([&](aim::HitEvent& event) {
+    if (event.target_type == "rune") rune->HandleContact(event, engine.Data());
+  });
+  aim::Pose muzzle;
+  muzzle.position = {center[0] + normal[0] * 0.6, center[1] + normal[1] * 0.6,
+                     center[2] + normal[2] * 0.6};
+  muzzle.quaternion = {1, 0, 0, 0};  // muzzle +X is forward; -normal is +X here
+  Check(pool.Spawn(engine.Data(), muzzle), "Cannot spawn rune test projectile");
+  for (int step = 0; step < 240 && rune->Snapshot().hits == 0; ++step) {
+    pool.BeforeStep(engine.Data());
+    rune->Apply(engine.Data());
+    mj_step(engine.Model(), engine.Data());
+    pool.AfterStep(engine.Data());
+    rune->Advance(engine.Model()->opt.timestep, engine.Data());
+  }
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(snapshot.hits == 1, "Real projectile did not register a rune hit");
+  Check(snapshot.state == aim::RuneState::kActivating, "Real projectile hit should start group 1");
+  Check(snapshot.contacts == 1 && snapshot.accepted_hits == 1 && snapshot.rejected_hits == 0,
+        "Real projectile rune statistics wrong");
+  Check(pool.ArmorHits() == 0 && pool.PlateHits()[0] == 0,
+        "Rune hit must not count as an armor hit");
+  const auto events = pool.TakeHitEvents();
+  bool saw_rune = false;
+  for (const auto& event : events) {
+    if (event.target_type != "rune") continue;
+    saw_rune = true;
+    Check(event.rune_hit && event.rune_index == highlighted && event.rune_ring >= 1 &&
+              event.rune_ring <= 10 && event.rune_outcome == "accepted",
+          "Real projectile rune event fields wrong");
+    Check(event.armor_hit == false && event.armor_index == -1 && event.armor_index < 0,
+          "Rune event must not claim armor_hit/armor_index");
+  }
+  Check(saw_rune, "No rune hit event published for real projectile");
+
+  // Miss the target deliberately: projectile flying wide must not count.
+  pool.ResetStatistics();
+  rune->ResetStatistics();
+  rune->Reset(engine.Data());  // inactive
+  rune->Trigger(engine.Data());
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  // Aim at a non-highlighted arm: real contact must fail the strict activation.
+  const int bad = NonHighlightedArm(snapshot);
+  const auto bad_center = rune->TargetCenter(bad, engine.Data());
+  const auto bad_normal = rune->TargetNormal(bad, engine.Data());
+  aim::Pose bad_muzzle;
+  bad_muzzle.position = {bad_center[0] + bad_normal[0] * 0.6,
+                         bad_center[1] + bad_normal[1] * 0.6,
+                         bad_center[2] + bad_normal[2] * 0.6};
+  bad_muzzle.quaternion = {1, 0, 0, 0};
+  pool.BeforeStep(engine.Data());
+  Check(pool.Spawn(engine.Data(), bad_muzzle), "Spawn wrong-arm shot");
+  for (int step = 0; step < 240 && rune->Snapshot().state == aim::RuneState::kActivating; ++step) {
+    pool.BeforeStep(engine.Data());
+    rune->Apply(engine.Data());
+    mj_step(engine.Model(), engine.Data());
+    pool.AfterStep(engine.Data());
+    rune->Advance(engine.Model()->opt.timestep, engine.Data());
+  }
+  Forward(engine);
+  snapshot = rune->Snapshot();
+  Check(snapshot.state == aim::RuneState::kFailed && snapshot.last_outcome == "wrong_blade" &&
+            snapshot.rejected_hits == 1 && snapshot.accepted_hits == 0,
+        "Real projectile hitting an unlit arm must fail with wrong_blade");
+  const auto wrong_events = pool.TakeHitEvents();
+  bool saw_wrong = false;
+  for (const auto& event : wrong_events) {
+    if (event.target_type != "rune") continue;
+    saw_wrong = true;
+    Check(!event.rune_hit && event.rune_outcome == "wrong_blade" && event.rune_ring == 0,
+          "Wrong-arm projectile event wrong");
+  }
+  Check(saw_wrong, "Wrong-arm projectile event missing");
+
+  // Armor/outpost behaviour must be untouched while the rune is active.
+  auto armor_config = base.GetConfig();
+  armor_config.rune_mode = "small";
+  armor_config.rune_auto_start = false;
+  armor_config.rune_wrong_hit_fails = true;
+  armor_config.projectile_pool_size = 8;
+  aim::Engine armor_engine(armor_config);
+  armor_engine.Rune()->Trigger(armor_engine.Data());
+  armor_engine.Target()->Configure(armor_engine.Target()->Settings(), armor_engine.Data());
+  auto armor_settings = armor_engine.Target()->Settings();
+  armor_settings.center = {5, 0, 0};
+  armor_settings.r1 = armor_settings.r2 = 0.6;
+  armor_settings.h1 = armor_settings.h2 = 0.8;
+  armor_settings.angle = 0;
+  armor_settings.angular_speed = 0;
+  armor_engine.Target()->Configure(armor_settings, armor_engine.Data());
+  aim::ProjectilePool armor_pool(armor_config, armor_engine.Model());
+  armor_pool.Reset(armor_engine.Data());
+  aim::Pose armor_muzzle;
+  armor_muzzle.position = {3.5, 0, 0.8};
+  Check(armor_pool.Spawn(armor_engine.Data(), armor_muzzle), "Spawn armor shot");
+  for (int step = 0; step < 150; ++step) {
+    armor_pool.BeforeStep(armor_engine.Data());
+    armor_engine.Rune()->Apply(armor_engine.Data());
+    armor_engine.Target()->Apply(armor_engine.Data());
+    mj_step(armor_engine.Model(), armor_engine.Data());
+    armor_pool.AfterStep(armor_engine.Data());
+    armor_engine.Rune()->Advance(armor_engine.Model()->opt.timestep, armor_engine.Data());
+  }
+  Check(armor_pool.ArmorHits() == 1 && armor_pool.PlateHits()[2] == 1,
+        "Armor hit regressed while rune is present");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    Check(argc == 2, "Pass fixture config YAML");
+    auto config = aim::Config::Load(argv[1]);
+    config.projectile_pool_size = 8;
+    config.rune_enabled = true;
+    config.rune_x = -2.0;
+    config.rune_y = 0.0;
+    config.rune_z = 2.6;
+    config.rune_heading = 0.0;
+    config.rune_initial_angle = 0.0;
+    config.rune_mode = "big";
+    config.rune_direction = "cw";
+    config.rune_seed = 2027;
+    config.rune_color = "blue";
+    config.rune_light_whiteness = 0.06;
+    config.rune_auto_start = false;
+    config.rune_inactive_delay = 0.2;
+    config.rune_activated_hold = 0.6;
+    config.rune_failed_hold = 0.3;
+    config.rune_wrong_hit_fails = true;
+    config.rune_activation_count = 0;
+
+    {
+      aim::Engine engine(config);
+      TestPoseAndMaterials(engine);
+      TestSmallRun(engine);
+      TestSmallFailures(engine);
+      TestBigRun(engine);
+      TestBigTimingAndEdges(engine);
+      TestRuleDurationHold(engine);
+      TestDetectionRadiusConfig(engine);
+      TestDeterminism(engine);
+      TestProjectileHit(engine);
+    }
+    {
+      aim::Engine engine(config);
+      TestForgivingWrongHits(engine);
+      TestAutoStartAndTrigger(engine);
+    }
+    std::cout << "PASS: rune pose/kinematics/materials, small and big 2027 rules, rings, gain tables, "
+                 "timers, strict/forgiving faults, detection shrink, determinism, real projectile "
+                 "hit + wrong-arm failure, armor regression.\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "RUNE FAIL: " << error.what() << '\n';
+    return 1;
+  }
+}

@@ -1,193 +1,214 @@
 # 能量机关（Power Rune）实现记录
 
-> 状态：**代码已回退**，本文档保留实现方法与踩坑记录，以后需要时可按文末方式恢复。
+> 状态：**已集成并验证**（2026-12-18，分支 `feat/rmuc-armor-lab`）。
+> 用户指南见 `/home/twy/RM_Simulation/RUNE_GUIDE.md`；接口与语义以代码和本文为准。
+> 规则依据：RMUC 2027 V1.0.0 §4.3.2.3（p54–56）、§5.6.3（p97–102）；视觉/反馈参考 Rust
+> `at_vision_simulator`（`POWER.glb` + `src/robomaster/power_rune.rs`）与 Godot
+> `dengzhihang520/rm_aim_sim`（2027 预设）。
 
-## 一、数据来源
+## 1. 数据来源与模型提取
 
 ```
-~/at_vision_simulator/                     Rust + Bevy 模拟器
-└── src/assets/
-    ├── POWER.glb    (40 MB)   能量机关模型（Blender 导出，glTF 2.0）
-    ├── vehicle.glb  (72 MB)   车辆模型（未挖掘）
-    └── GROUND_DISPLAY.glb
+~/at_vision_simulator/src/assets/POWER.glb   (40 MB)   Rust 模拟器能量机关模型
+tools/export_rune_mesh.py                     (可复现导出脚本)
+src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
 ```
 
-`POWER.glb` 结构：
-- 102 个节点、99 个 mesh、2 个材质
-- 材质 0 = `BASE_MATERIAL`（黑 `0.014,0.014,0.014`）
-- 材质 1 = `RED_EMISSION`（黑底 + 红色自发光 `1,0.005,0.005`）
-- 节点名规律：`BASE` / `FACE_{1,2}_...` / `FACE_{i}_TARGET_{1..5}_{STATE}`
+`POWER.glb` 要点：
+- 102 个节点、99 个 mesh、2 个材质：mat0 `BASE_MATERIAL`（暗色），mat1 `RED_EMISSION`（发光）。
+- 结构是**平铺零件库**：`BASE`（底座/立柱/横梁）、`FACE_1`（红/小侧 49 节点）、`FACE_2`（蓝/大侧 49 节点）。
+  本实现只取 FACE_1 几何、在 MuJoCo 中按 `rune_color` 重新着色（FACE_2 几何几乎相同）。
+- 节点带旋转（`FACE_1_TARGET_i` 等），必须**应用全部节点 TRS**（`world = parent * node`，glTF Y-up）。
+- 五个靶心构成半径 ≈0.6987 m 的五边形、间隔 72°；T1 靶心位于面局部 (0.303, −0.629, 0.003)，
+  径向角 −64.294°。导出时把 T1 重新居中并按 −θ 旋到臂局部系（靶心在原点、+X 径向向外、+Y 切向、+Z 朝前），
+  转子框 `FACE_1_BASE` 同样旋到 T1 对齐角，使 5 个臂体按 72° 摆放即与模型一致。
 
-## 二、关键发现（重要，避免重复踩坑）
+导出产物（`rune_mesh/`，单材质/文件、仅 `v`+`f`、保留右手缠绕，法线由 MuJoCo 重算）：
 
-### 1. 这是「零件库」，不是装配好的场景
-
-- 102 个节点**平铺**，没有父子层级
-- `FACE_1` 和 `FACE_2` 是两套完整的五臂零件（各 49 个 mesh）
-- 五个 `TARGET_1..5` 的位置构成五边形（半径≈0.7 m），但**不在同一平面**，
-  且各自绕局部 Y 轴倾斜约 60°
-- Rust 侧靠 `insert_all_child` + 按名字查找（`FACE_{i}_R_POWERED` 等）在运行时组装
-
-**直接整模搬到 MuJoCo 的实测结果**：五臂风车结构可见，但 **5 个靶里只有 1 个露出发光环**
-（其余因倾斜转到背面）。
-
-### 2. 单个靶的网格是居中的
-
-`FACE_1_TARGET_1_ACTIVE` 的顶点**已经相对靶心**：
-- 中心 ≈ (0, 0, 0)
-- 半径 0.008 ~ 0.148（Φ296 ≈ 有效检测 Φ300）✓
-- 所以复制 5 份、按五边形摆放即可，不需要做 translation 补偿
-
-### 3. 发光部分是立体灯罩，需要压扁
-
-- `TARGET_1_ACTIVE` 的材质 1（发光）：7630 顶点，**z 厚度 0.204 m**
-- MuJoCo 里用 `<mesh scale="1 1 0.15">` 压到 ~0.03 m
-
-### 4. 各状态 mesh 的顶点数（FACE_1_TARGET_1）
-
-| mesh | 顶点 | 说明 |
+| 文件 | 顶点/三角 | 内容（臂局部系，除注明外）|
 |---|---|---|
-| `TARGET_1_ACTIVE` | mat1=7630, mat0=18169 | **点亮状态**：发光环带 + 靶面 |
-| `TARGET_1_ACTIVATED` | mat0=430, mat1=824 | 已激活（环数灯效）|
-| `TARGET_1_COMPLETED` | mat0=1217, mat1=791 | 完成 |
-| `TARGET_1_DISABLED` | mat0=1081 | 未点亮（纯黑靶面）|
-| `TARGET_1_PADDING` | mat1=18746 | 底板 |
-| `TARGET_1_LEGGING_1/2/3` | mat1=24~32 | 进度灯 |
-| `R_POWERED` / `R_UNPOWERED` | 100 | 中心 R 标识 |
+| `pedestal.obj` | — | 根 `BASE` 底座+立柱+横梁（面局部系；y 拉伸至底部 −2.6 m）|
+| `rotor_frame.obj` | 最大 | `FACE_1_BASE` 五臂风车骨架（面局部系）|
+| `target_disabled.obj` | — | T1 DISABLED 暗靶盘 Φ300（常显，共用 `rune_dark`）|
+| `target_active.obj` | 7630 / 3826 | 待击打图案：3 条 20 mm 环带（r 15–35/55–75/115–135 mm）+4 辐条+中心 |
+| `target_activated.obj` | 824 / 512 | 外圈（r 134.6–150.4 mm）|
+| `target_completed.obj` | 791 / 512 | 中心小环（r 29.6–45.4 mm）|
+| `padding.obj` | 18746 / 6366 | 靶板外框 382×372 mm（r 0.00–0.19 m 附近）|
+| `legging_1.obj` | 30 / 11 | V 框+靠轮毂实心中轴（r 0.138–0.317 m，y ±0.199）|
+| `legging_2.obj` / `legging_3.obj` | 24 / 32 | 中轴远端两段（r 0.315–0.408 / 0.404–0.524 m）|
+| `arrows.obj` | 69 / 45 | 流水箭头纹（静态 chevron，r 0.183–0.492 m）|
+| `r_padding.obj` / `r_powered.obj` / `r_unpowered.obj` | 692 / 100 / 100 | 中心 R 标识 Φ106（面局部 z≈0.17，不随转子转）|
 
-## 三、提取方法（脚本见 `tools/export_rune_mesh.py`）
+合计 **250,445 顶点 / 87,988 三角 / 8.73 MB**；重新运行 `export_rune_mesh.py --out <tmp>` 与仓库文件逐字节一致
+（2026-12-18 验证）。对原始 glTF 的唯一坐标修正是 R 字形沿面局部 +Z 平移 **1.0 mm**（原始与 R_PADDING 浮雕
+共面会 z-fighting）；底座 y 拉伸因子 1.09968 使底面落在 −2.6 m。
 
-GLB 是 glTF 2.0 二进制：
-```
-[12 字节 header: magic, version, length]
-[chunk 0: length(4) + type(4) + JSON]
-[chunk 1: length(4) + type(4) + BIN]
-```
+## 2. 场景与材质（`scenes/rune.xml`、`scenes/lab.xml`）
 
-解析步骤：
-1. 读 JSON chunk 拿到 `nodes` / `meshes` / `accessors` / `bufferViews` / `materials`
-2. 从 `accessor` → `bufferView` → BIN chunk 读 `POSITION`（VEC3 f32）和 `indices`（SCALAR u16/u32）
-3. 按 `primitive.material` 拆分（同一 mesh 可能含发光和黑色两个 primitive）
-4. **丢弃节点 rotation**（否则靶面倾斜 60°，从正面看是椭圆）
-5. 导出 OBJ（`v` + `f`）
+对象命名（冻结，`RuneTarget` 按名字查找）：
+- `rune_center`（mocap，默认 `pos="-1 0 2.6" quat="0.5 0.5 -0.5 -0.5"`：面局部 +Z→世界 −X（正对初始相机）、
+  +Y→世界 +Z、+X→世界 −Y）→ 子树：
+  - `rune_pedestal`（固定）：`rune_pedestal_mesh`（`rune_dark`，group 2）。世界 z 范围 [0, 2.888]（底座落地）。
+  - `rune_hub`（固定）：`rune_r_padding`（暗）、`rune_r_powered`、`rune_r_unpowered`。不随转子旋转。
+  - `rune_rotor`（hinge `rune_spin` 绕局部 +Z，无阻尼、微小惯量；由 `RuneTarget` 运动学驱动）：
+    `rune_frame_mesh` + 5 个 `rune_arm_i`（`pos=(0.7cos72i°, 0.7sin72i°,0)`，`quat=Rz(72i°)`）。
+  - 每个 `rune_arm_i`：`rune_t{i}_target_{disabled,active,activated,completed}`、`_padding`、
+    `_legging_{1,2,3}`、`_arrows`、`_progress_{0..4}`（5 个盒体覆盖 `legging_1` 实心中轴，
+    x=−0.5245..−0.3993、y=±0.0301、z=0.0135，位于 V 框/中轴前方避免 z-fighting）、
+    碰撞圆柱 `rune_hitbox_{i}`（r=0.150、半高 0.010、`contype=1 conaffinity=2`、`group=3`、rgba 透明）。
+- 材质：常显暗色机构共用 `rune_dark`（0.035/0.035/0.04，specular 0.3）；**67 个可切换 geom 各有独立材质**
+  （`rune_mat_t{i}_{active,activated,completed,padding,legging_1,legging_2,legging_3,arrows,progress_0..4}` = 65 个
+  + `rune_mat_r_powered` + `rune_mat_r_unpowered`），默认隐藏（alpha 0、emission 0），仅 `r_unpowered` 默认可见。
+  `RuneTarget::BindObjects` 会校验 67 个切换材质不重复，否则启动抛错。
+- 全部发光材质由 `RuneTarget` 通过 `geom_matid → mat_rgba / mat_emission` 驱动：
+  可见 = 队伍色按 `light_whiteness` 混白 + alpha 1 + emission 1；隐藏 = alpha 0 + emission 0；
+  R 未通电 = 深灰（0.05,0.05,0.05）alpha 1 emission 0。命中闪光额外 +0.60 混白（0.15 s，夹在 [0,1]）。
+- `lab.xml` 添加一次 `<include file="rune.xml" />`；`Engine` 在模型含 `rune_center` 时创建 `RuneTarget`。
+- 几何/编译实测（`tests/check_rune_geometry.py`）：5 臂 r=0.7000 m、间隔 72.00°、法线 (−1,0,0)；
+  碰撞圆柱 r=0.150 半高 0.010、位于靶心；靶盘实测 Φ300.0 mm（规则名义 Φ308/有效 Φ300）；
+  `MjModel.from_xml_path(lab.xml)` 热缓存 0.06 s、冷启动 ≈0.5 s（目标 <1.5 s）。
 
-产出：
-- `ring_glow.obj`：7630 顶点，三条 20 mm 宽同心环带 + 中心 R 标识（Φ296）
-- `plate_dark.obj`：1081 顶点，黑色靶面底板（Φ300）
+## 3. 规则状态机（`src/rune.cpp`，`include/rm_auto_aim_sim/rune.hpp`）
 
-## 四、当时采用的最终方案
+状态：`inactive / activating / activated / failed`。`Advance(dt, data)` 由 `Engine::Step` 每物理步（0.5 ms）调用，
+`HandleContact(event, data)` 由 `ProjectilePool` 命中回调在**同一物理步**内调用（先于 `Advance`），
+因此命中灯效/计时在下一帧相机前就生效。计时用 `clock_`（仅 enabled 时推进）与绝对 deadline，容差 1e-9 s。
 
-**手绘五臂结构 + 原模型的靶面图案**：
+- 进入 `activating`（`EnterActivating`）：清空 progress/hits/rings/arm_hits/目标/黑屏/闪光/增益；
+  `global_deadline = clock + 20`；大符抽取 `a∈[0.780,1.045]`、`ω∈[1.884,2.000]`（`b=2.090−a`）、`t=0`、
+  `angle0=angle`；立即 `ChooseGroup()`（首组无入场黑屏）；小符 `detection_radius` 恒 0.150。
+- `ChooseGroup`：小符从 `arm_hits[i]==0` 的臂中随机 1 个；大符从 5 臂随机 2 个不同臂（`PickArm` 不放回）；
+  `target_deadline = clock + 2.5`。
+- 接受命中（正面且径向 ≤ `DetectionRadius()`、activating、非黑屏、臂在 `targets_` 内）：
+  `ring = clamp(11 − ceil(round(radial_mm)/15), 1, 10)`；`hits++`、`rings_`、实时 `average_ring_`、`arm_hits[arm]++`、
+  `flash_arm/flash_until`。小符：移除该臂、`progress++`，≥5 → `EnterActivated()`，否则 `StartBlackout()`。
+  大符：第一次命中（`!secondary_`）→ 移除该臂、`progress++`、`secondary_=true`、`target_deadline=∞`、
+  `secondary_deadline=clock+1.0`（第 5 组同样给 1 s）；第二次命中（`secondary_`）→ 移除剩余臂、`secondary_=false`，
+  `progress_≥5` → `EnterActivated()`，否则 `StartBlackout()`。
+- `Advance` 优先级：全局超时（`global_timeout`）→ 黑屏结束（`ChooseGroup`）→ 大符第二靶超时
+  （`secondary_=false`；`progress_≥5` → `EnterActivated()`，否则 `StartBlackout()`）→ 主窗口超时
+  （`target_timeout`）→ 激活/失败停留结束（`EnterInactive`）。
+- `HandleContact` 判定顺序：`enabled` → 臂号有效 → **背面**（`dot(velocity, target_normal) ≥ 0` → `backside`，
+  不进统计、不改状态）→ 径向 > `DetectionRadius()+1e-9` → `outside_detection`（计入 contacts/rejected，**不失败**）
+  → 状态非 activating → `inactive/activated_state/failed_state` → 黑屏 → `wrong_blade`（严格则 `EnterFailed`）
+  → 非点亮臂 → `wrong_blade`（严格则 `EnterFailed`）→ 接受。
+- `EnterActivated`：`total_activations_++`；大符 `activation_count_++`；`UpdateBenefit()`（平均环与增益表）；
+  停留 = `activated_hold>0 ? activated_hold : gain_duration`；`last_outcome="activated"`。
+- `EnterFailed`：清空进度/命中/环/臂计数/目标/黑屏/**增益**；`last_outcome=reason`；停留 `failed_hold` 后 `EnterInactive`。
+- `EnterInactive`：清空进度/命中/环/臂计数/增益；保留 `last_outcome`；`auto_start` 时 `inactive_deadline=clock+delay`。
+- `Configure`：校验后实时应用 center/heading/color/whiteness/auto_start/失败策略等；**不调用 `mj_setConst`**；
+  仅在 `auto_start`/`inactive_delay` 变化时重置未激活计时；模式切换 → 重开一轮并把大符累计次数恢复为启动值；
+  `settings.activation_count` 始终视为启动初值（运行中累计由 `activation_count_` 维护）。
+- `Trigger`：任意状态立即重开一轮（保留 `activation_count_`/`total_activations_`）；`enabled=false` 时忽略。
+- `Reset`：恢复启动配置（含初始方向模式/随机重抽）、累计次数与总次数、统计、状态、角度、时钟；
+  不改 viewer 相机/外观。`ResetStatistics`：仅清 rune 会话统计（contacts/accepted/rejected/plate_hits），机制继续。
+- `SetEnabled(false)`：`WritePose` 把 `rune_center` 停放到 (1000, 1000+10·mocapid, −1000)，材质全灭（含 R），
+  `Advance` 直接返回（时钟/角度冻结）；重新启用恢复原姿态、材质与状态。
+- 旋转：`WritePose` 写 `mocap_pos=center`、`mocap_quat=Rz(heading)·q0`、`qpos=remainder(angle,2π)`、`qvel=角速度`；
+  大符 activating 用解析积分 `angle = angle0 + dir·(b·t + a/ω·(1−cos ωt))`，`activating_t_` 每步 +dt；
+  其余状态 `angle += dir·π/3·dt`。`Snapshot` 额外暴露 `big_amplitude/big_omega/activating_time`。
+- 碰撞统计：`contacts_` = enabled 时所有正面 rune 接触；`accepted_hits_` = 接受命中；`rejected_hits_` = 其余正面接触；
+  `hit_rate = accepted/contacts`；背面/停用不计数。rune 命中**不计入**池的 `armor_hits_/plate_hits_/outpost_plate_hits_`。
 
-- 五臂/靶座/中心轮毂：MuJoCo 基本几何（box + cylinder）手工搭建，
-  这样可以精确控制半径（0.7 m）、72° 间隔、朝向
-- 靶面图案：用从 `POWER.glb` 提取的 `ring_glow.obj` + `plate_dark.obj`，复制 5 份
-- 效果：靶面上有原模型的三圈环带纹理（带缺口的真实图案），比纯同心圆更像真机
+增益表（`UpdateBenefit`）：大符 `duration = {30,35,40,45,50,60}[clamp(hits−5,0,5)]`；
+`attack = avg≤7 ? 150 : (avg≤9 ? 200 : 300)`；`defense = avg≤9 ? 25 : 50`；
+`cooling = avg≤3 ? 0 : (avg≤8 ? 2 : (avg≤9 ? 3 : 5))`；`experience = 750`。
+小符固定 `45 s / 0 / 25 / 0 / 1200`。
 
-**规则参数**（来自 `dengzhihang520/rm_aim_sim` 的 `docs/power_rune.md`）：
+## 4. 视觉映射（`RuneTarget::ApplyVisuals`）
 
-| 项目 | 数值 |
+| 状态 | 规则 |
 |---|---|
-| 五臂 | 等分 72° |
-| 靶心旋转半径 | 700 mm |
-| 圆靶直径 | 308 mm（有效检测 Φ300）|
-| 中心 R 标识 | Φ106 mm |
-| 三圈灯带 | 半径 15–35 / 55–75 / 115–135 mm（宽 20 mm）|
-| 小符转速 | π/3 rad/s ≈ 1.047（匀速）|
-| 大符转速 | `a·sin(ωt)+b`，a∈[0.780,1.045]、ω∈[1.884,2.000]、b=2.090−a |
-| 大符角度 | `angle(t) = angle0 + b·t + (a/ω)(1−cos(ωt))` |
-| 符心高度 | 2.6 m |
+| 未激活/失败/停用 | 全部切换材质灭；R 未通电（停用时连 R 也灭，且整机停放场外）|
+| activating 非黑屏 | 高亮臂（`targets_` 非 −1）：`target_active+arrows`；`legging_1/2/3` 关（即使曾命中过）|
+| 小符命中臂 | `target_activated` + `legging_1/2/3`（黑屏期间保持；不亮 `padding`）|
+| 大符命中臂 | 闪光 0.15 s：`target_activated`+`legging_1`（+0.60 混白）；之后仅 `legging_1`；`legging_2/3`、`padding` 不亮 |
+| 大符进度段 | 非高亮臂显示 `progress_0..display_progress−1`（`display = secondary ? progress−1 : progress`）；高亮臂隐藏（箭头占用中轴）|
+| 黑屏 200 ms | 待打靶/箭头/进度/`padding`/`target_completed` 全灭；**命中臂确认灯保持**（小符 `target_activated+legging_1/2/3`；大符 `legging_1` + 0.15 s 内闪光）；R 保持亮 |
+| 已激活 | 五臂 `target_completed+padding+legging_1/2/3+progress_0..4`；箭头/`target_active`/`target_activated` 灭；R 亮 |
 
-## 五、踩过的坑（以后加任何目标模块都会遇到）
+设计说明：黑屏“待打靶灭、命中臂亮”是对规则“灯效熄灭至多 200 ms”的刻意细化（Rust 式即时命中反馈，
+200 ms 空档仍表现为待打靶/进度闪烁与跳变）；大符命中臂亮 `legging_1`（V 框）来自 Rust；进度段是本项目为
+规则“灯臂中部亮起约 1/5”新增的 5 个盒体（POWER.glb 无此几何），因此与箭头同占中轴时优先箭头、进度段只在
+非高亮臂显示。详见 `RUNE_GUIDE.md` §8。
 
-### 1. `mj_setConst` 会重置 qpos/qvel ⚠️ 最坑
-
-`RuneTarget::Configure` 里调 `mj_setConst(model_, data_)` 会把**整个 data 的
-qpos/qvel 重置到 qpos0/0**，把场景里四板、前哨站的关节角一起清零
-（表现：outpost 的 `outpost_spin` 从 0.37 rad 变 0，ctest 直接失败）。
-
-**正确做法**：调用前后备份/恢复
-```cpp
-std::vector<mjtNum> qpos_backup(data->qpos, data->qpos + model_->nq);
-std::vector<mjtNum> qvel_backup(data->qvel, data->qvel + model_->nv);
-const mjStatistic statistics = model_->stat;
-mj_setConst(model_, data);
-std::copy(qpos_backup.begin(), qpos_backup.end(), data->qpos);
-std::copy(qvel_backup.begin(), qvel_backup.end(), data->qvel);
-model_->stat = statistics;
-```
-
-### 2. glTF 是 Y-up，MuJoCo 是 Z-up
-
-- **底座**（`BASE`）高度在 glTF 的 Y 轴 → 需要转：`(x,y,z) → (x,-z,y)`
-- **符面**（五臂/靶）本身在 glTF 的 **XY 平面**（法线 Z）→ **不要转**，
-  转了反而把符面立成 XZ 平面
-- 两者要分别处理，不能一刀切
-
-### 3. MuJoCo 的 UI 字体只支持 ASCII
-
-`mjMAXUINAME = 40` 字节，字体是内置 `mjFONT_NORMAL/SHADOW/BIG`（ASCII 32–126），
-**没有** `mjr_setFont` 之类的自定义字体接口，pip 装的又是预编译库。
-写入 UTF-8 中文**不崩溃但显示乱码**，所以模拟器 UI 只能保持英文。
-
-### 4. 新增目标模块的接入点清单
-
-加一个新模块（类似 rune）需要改这些地方：
+## 5. 集成点（新增模块接入清单）
 
 | 文件 | 改动 |
 |---|---|
-| `scenes/xxx.xml` | 模型（含 `<asset>` 材质）|
-| `scenes/lab.xml` | `<include file="xxx.xml" />` |
-| `include/rm_auto_aim_sim/config_fields.def` | `xxx_enabled` 等配置字段（X-macro）|
-| `src/config.cpp` | 参数校验 `require(...)` |
-| `include/rm_auto_aim_sim/xxx.hpp` + `src/xxx.cpp` | 目标类（Configure/Apply/Advance/Reset/SetEnabled）|
-| `include/rm_auto_aim_sim/engine.hpp` | `#include`、`XxxTarget* Xxx()`、成员 |
-| `src/engine.cpp` | 创建/Reset/Apply/Advance + `StateFrame.xxx_enabled` |
-| `include/rm_auto_aim_sim/types.hpp` | `StateFrame` 加 `bool xxx_enabled` |
-| `src/viewer_hooks.cpp` | UI 面板 + `kXxxEnabledItem` 索引 + 事件处理 + 灰显循环 |
-| `src/ros_bridge.cpp` | `/sim/xxx_enabled` latched 发布 |
-| `CMakeLists.txt` | `aim_core` 源文件列表 |
-| `config/sim.yaml` | 配置段 |
+| `tools/export_rune_mesh.py` | POWER.glb → 14 OBJ（节点 TRS、T1 对齐、底座拉伸、R +1 mm、进度/箭头统计）|
+| `scenes/rune.xml` / `scenes/rune_mesh/*` | 场景/材质/碰撞体（可独立加载）|
+| `scenes/lab.xml` | `<include file="rune.xml" />` 一次 |
+| `include/rm_auto_aim_sim/config_fields.def` | 17 个 `rune_*` 字段（`rune_enabled` 缺省 false，sim.yaml 为 true）|
+| `src/config.cpp` | rune 参数校验（坐标/朝向/枚举/时长/seed/activation_count）|
+| `include/rm_auto_aim_sim/rune.hpp` + `src/rune.cpp` | `RuneTarget` 状态机/视觉/统计/旋转 |
+| `include/rm_auto_aim_sim/types.hpp` | `RuneState`、`RuneSnapshot`、`HitEvent.rune_*`、`StateFrame.rune(_enabled)` |
+| `include/rm_auto_aim_sim/engine.hpp` + `src/engine.cpp` | `Rune()/RequestRuneTrigger()/TakeRuneTrigger()`；创建/SetEnabled/Apply/Advance/Reset/ResetStatistics/CopyRenderSettings 兼容；pool 命中回调 → `HandleContact` |
+| `include/rm_auto_aim_sim/projectile_pool.hpp` + `src/projectile_pool.cpp` | `rune_hitbox_i` 映射、`target_type="rune"`、`velocity` 填充、`SetHitCallback`、rune 不计入 armor/outpost 统计 |
+| `src/viewer_hooks.cpp` | POWER RUNE 面板（section 3）、10 行状态读数、HIT STATISTICS 两行、默认 Orbit 取景、`Restore YAML look` 混白、历史重置同步 |
+| `src/ros_bridge.cpp` | `/sim/rune_enabled`(latched)、`/sim/rune_state`、`/sim/rune_hit`、`/sim/rune_trigger`、`/sim/statistics` 与 `/sim/projectile_hit` 追加字段 |
+| `CMakeLists.txt` | `src/rune.cpp` + `aim_rune_tests`（`rune_mechanics`）+ render probe 扩展 |
+| `config/sim.yaml` | rune 段（全部字段带行内注释）|
+| `tests/rune_tests.cpp` | 机制/视觉/统计/真实弹丸/回归测试（61 KB）|
+| `tests/render_probe.cpp` | `RunRuneRenderProbe`：24 张状态渲染 + 材质/像素/snapshot 断言 |
+| `tests/run_render_test.py` | 追加 `RunRuneRenderProbe` 调用与 PNG 转换 |
+| `tests/run_rune_render_test.py` / `check_rune_geometry.py` / `ros_rune_check.py` / `run_ros_case.sh` | 独立复现脚本（见 `RUNE_GUIDE.md` §9）|
 
-## 六、如何恢复
+`Engine::CopyRenderSettings` 已包含 `mat_rgba/mat_emission` 等数组，独立相机线程的模型副本会同步 rune 材质；
+`RuneTarget` 不再使用 `mj_setConst`（全部几何 XML 定型），因此不会重置四板/前哨站关节角。
 
-代码在 git 历史里（分支 `feat/rmuc-armor-lab`）：
+## 6. 测试与验证结果（2026-12-18）
 
-```
-e450179  feat(rune): 靶面图案改用 Rust 模拟器 POWER.glb 的原始发光环带
-daf72c9  feat(rune): 补齐连接臂、靶座、中心轮毂
-efced32  feat: 新增能量机关（Power Rune）模型，独立 enable 开关
-```
+- `bash build.sh`：**ctest 6/6 通过**——`gimbal_projectile_lifecycle`、`armor_target_statistics`、
+  `outpost_mechanics_continuous_yaw`、`rune_mechanics`（约 1.1 s）、`configuration_contract`（sim.yaml 128 参数）、
+  `bounded_camera_publication`。
+- `rune_tests.cpp` 覆盖：位姿/72°/0.7 m/碰撞体/材质唯一与颜色/heading/禁用停放/Reset；小符 5 组（环 10/7/9/1/1、
+  超时、错靶、黑屏、外部检测、背面、未激活/已激活/失败忽略、四命中后重复命中失败）；大符 5 组（双靶、第二靶窗口、
+  第 5 组 10 命中与 9 命中两条路径、进度灯滞后、黑屏、错靶、主超时、全局超时单步分支、解析积分与速度公式、
+  重亮臂只亮靶图案+箭头）；检测半径配置 1/2（60/105 mm 边界 104/105/106、59/60/61 与 outside 优先）；
+  增益表（5/9/10 命中与 avg 7.0/9.11/9.67/10.0）；确定性 seed；真实 17 mm 弹丸命中/错靶/装甲回归；
+  宽容模式；auto_start/Trigger/失败恢复/规则时长 hold。
+- 另有独立探针与 ROS 端到端脚本：`tests/run_rune_render_test.py` 24 状态渲染 + `rune_report.txt`；
+  `tests/run_ros_case.sh big|small|disabled`（隔离 `ROS_DOMAIN_ID=93`）：big 30/30、small 31/31（真实弹丸 5 发
+  5 中完成小符激活、错靶失败、`/sim/rune_hit` 与 `/sim/projectile_hit` 一致、统计独立）、disabled 全过。
+  截图与摘要见 `/home/twy/RM_Simulation/screenshots/rune_*.png` 与 `rune_verification_report.txt`。
+- 性能：模型编译 0.06 s（热）/≈0.5 s（冷）；render ceiling rune ON 1242 FPS vs OFF 1176 FPS；
+  step 0.080 vs 0.079 ms；带 NVIDIA 环境 viewer 相机 149.96–150.1 FPS（llvmpipe 基线约 34–42 FPS，非回归）。
+- 回归：四板/前哨站全部 ctest 与 `RunRenderProbe/RunLabRenderProbe/RunDarkRenderProbe/RunShaderRenderProbe/
+  RunAsyncQueueProbe/RunOutpostRenderProbe` 在 rune 存在于场景且可启用时通过；rune 命中不污染 armor/outpost 统计。
 
-恢复方式（任选）：
+## 7. 踩坑记录
 
-```bash
-# 只恢复文件
-git checkout e450179 -- \
-  src/rm_auto_aim_sim/scenes/rune.xml \
-  src/rm_auto_aim_sim/scenes/rune_mesh/ \
-  src/rm_auto_aim_sim/include/rm_auto_aim_sim/rune.hpp \
-  src/rm_auto_aim_sim/src/rune.cpp \
-  tools/export_rune_mesh.py
+1. **`mj_setConst` 会重置 qpos/qvel**（历史坑）：旧实现曾导致 outpost 关节角被清零。现全部几何 XML 定型，
+   运行时不调用 `mj_setConst`；`RuneTarget` 只写 mocap/qpos/qvel/材质。
+2. **POWER.glb 是平铺零件库 + 节点旋转**：必须应用全部节点 TRS；T1 要重新居中/旋转；否则只有 1 个靶面朝前。
+3. **glTF Y-up → MuJoCo Z-up**：符面在 XY 平面（法线 +Z）不转；底座 BASE 单独处理并拉伸落地。
+4. **MuJoCo 网格自动惯性系**：编译器把 mesh 顶点转到自动惯性主轴（`mesh_pos/mesh_quat`），
+   用 Python 读 `model.mesh_vert` 做局部坐标检查会被误导；布局/尺寸以 OBJ 或渲染为准。
+5. **可切换材质必须唯一**：67 个切换 geom 各用独立材质，`BindObjects` 会检查；`target_disabled` 共用 `rune_dark`。
+6. **R 字形 z-fighting**：导出时 +1.0 mm 前移。
+7. **UI 索引/宽度**：section/item 索引全部常量（`kRun*`），改 section 顺序不再漏项；1280×720 下 STATIC 值列
+   实际仅约 21 字符，读数每行需 ≤20 字符（超长会被截断）。
+8. **自由相机 azimuth**：205° 拍背面、25° 拍正面 3/4（`RunRuneRenderProbe` 宽视角用 25°）；viewer Orbit 用
+   `azimuth = heading`。
+9. **黑场相机看不到暗色机构**：未激活/失败在默认暗场 Shader 相机里是全黑（无发光），属检测视角正常现象；
+   看结构用中性光宽视角或 viewer Orbit。
+10. **ROS 多进程串扰**：默认 `ROS_DOMAIN_ID=0` 下多个仿真的 `/sim/rune_state`、`/sim/rune_hit`、`/sim/statistics`
+    会混流（每个仿真的 `shot_id` 都从 1 开始，易误判“重号事件”）。所有 ROS 验收用独立 domain（脚本默认 93）。
+11. **自动连发 + 严格规则**：15 Hz 连发时第二发打在同一已命中臂上即 `wrong_blade` → Failed（规则如此）；
+    练习需点射/停火，或用 `rune_wrong_hit_fails: false`（取消 Strict rules）。
+12. **20 s 全局超时为安全网**：实时 2000 Hz 下，未命中会先触发 2.5 s 主超时；满命中流程最多 18.3 s < 20 s，
+    因此实时运行观察不到 `global_timeout`（仅单步大 dt/未来时序变化才会触发；`rune_mechanics` 用单步 20.5 s 覆盖）。
+13. **弹丸首接触统计**：`projectile_hit_lifetime: 2.0` 使已命中弹丸继续参与碰撞 2 s，但每发只产生一次 `HitEvent`
+    （`slot.hit_time` 守卫）；不要据此误判重复命中。
+14. **黑屏期间命中臂灯效**：contract 初稿写“全灭”，实现改为“待打靶/进度灭、命中臂保留”；探针/测试/文档均已按最终语义。
 
-# 然后把下面这些地方重新接上（回退时已撤销）：
-#   lab.xml 的 include、config_fields.def 的 rune_* 字段、config.cpp 校验、
-#   engine.hpp/cpp 的 rune_ 成员、types.hpp 的 rune_enabled、
-#   viewer_hooks.cpp 的 POWER RUNE 面板、ros_bridge.cpp 的 /sim/rune_enabled、
-#   CMakeLists.txt 的 src/rune.cpp、sim.yaml 的 rune 段
-```
+## 8. 已知简化与后续可做
 
-**注意**：`rune_mesh/*.obj` 是从 `POWER.glb` **生成**的，不是手写资产。
-重新生成：
-```bash
-# 把 tools/export_rune_mesh.py 里的 SRC 指向 POWER.glb，然后
-python3 tools/export_rune_mesh.py
-# 产出 ring_glow.obj / plate_dark.obj 到脚本同目录
-```
-
-## 七、没做的事（如果以后要继续）
-
-- 原模型五臂是立体零件库，没做运行时组装（需要复刻 Rust 的 `insert_all_child` 逻辑）
-- 没做「流水箭头」动画和灯效状态机（待击打/命中/完成/进度）
-- 没做「小符/大符」的规则状态机（只做了转速差异：匀速 vs 正弦）
-- `vehicle.glb`（72 MB）没挖，里面可能有前哨站/装甲车模型
+- 只实现 2027 规则；无 2025 兼容。
+- 静态 chevron 箭头（Rust 同款无滚动）；无音效；无 0–50 mm 机构下坠；不模拟红蓝双侧共轴反转。
+- 单台可配置颜色/方向的能量机关；比赛赛程/机会经济、增益对队友/建筑的实际作用不模拟（仅记录/发布）。
+- 靶盘实测 Φ300（POWER.glb 原始）而非名义 Φ308；命中/检测口径为 Φ300。
+- 自瞄栈尚无能量机关检测/跟踪模型；提供 `/sim/rune_state`、`/sim/rune_hit` 供后续接入。
+- 未在官方 RMUC 场地包（`field_xml`）下验证摆放/遮挡；未做数分钟级长稳/内存压力测试。
+- `activation_count` 运行中可 >2（累计语义），`rune_activation_count` 初值/Reset/切换大小符限 0..2。

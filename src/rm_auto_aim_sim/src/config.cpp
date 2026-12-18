@@ -1,5 +1,6 @@
 #include "rm_auto_aim_sim/config.hpp"
 
+#include <mujoco/mujoco.h>
 #include <yaml-cpp/yaml.h>
 
 #include <cmath>
@@ -130,6 +131,26 @@ void Config::Validate() const {
               (outpost_color == "red" || outpost_color == "blue") &&
               std::isfinite(outpost_light_whiteness) && outpost_light_whiteness >= 0 &&
               outpost_light_whiteness <= 1, "Outpost parameters invalid");
+  require(std::isfinite(rune_x) && std::isfinite(rune_y) && std::isfinite(rune_z),
+          "Rune centre coordinates invalid");
+  require(std::isfinite(rune_heading) && std::abs(rune_heading) <= mjPI + 1e-9,
+          "rune_heading must be in [-pi, pi]");
+  require(rune_mode == "small" || rune_mode == "big", "rune_mode: small or big");
+  require(rune_direction == "cw" || rune_direction == "ccw" || rune_direction == "random",
+          "rune_direction: cw, ccw or random");
+  require(rune_color == "red" || rune_color == "blue", "rune_color: red or blue");
+  require(std::isfinite(rune_initial_angle), "rune_initial_angle invalid");
+  require(std::isfinite(rune_light_whiteness) && rune_light_whiteness >= 0 &&
+              rune_light_whiteness <= 1,
+          "rune_light_whiteness must be in [0,1]");
+  require(std::isfinite(rune_inactive_delay) && rune_inactive_delay >= 0 &&
+              rune_inactive_delay <= 120 && std::isfinite(rune_activated_hold) &&
+              rune_activated_hold >= 0 && rune_activated_hold <= 600 &&
+              std::isfinite(rune_failed_hold) && rune_failed_hold > 0 && rune_failed_hold <= 60,
+          "Rune hold/delay durations invalid");
+  require(rune_seed >= 0, "rune_seed must be >= 0");
+  require(rune_activation_count >= 0 && rune_activation_count <= 2,
+          "rune_activation_count must be in [0,2]");
   std::set<std::string> frames;
   for (const auto& frame : {frame_world, frame_base, frame_yaw, frame_pitch, frame_camera,
                             frame_camera_optical, frame_muzzle}) {

@@ -139,6 +139,18 @@ void CommandMailbox::SetFire(bool enabled) {
   fire_time_ = std::chrono::steady_clock::now();
 }
 
+void CommandMailbox::RequestRuneTrigger() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  rune_trigger_ = true;
+}
+
+bool CommandMailbox::TakeRuneTrigger() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const bool pending = rune_trigger_;
+  rune_trigger_ = false;
+  return pending;
+}
+
 void CommandMailbox::Apply(const Config& config, double current_pitch, double current_yaw,
                            double& target_pitch, double& target_yaw, bool& fire) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -193,6 +205,15 @@ Engine::Engine(Config config) : config_(std::move(config)) {
       outpost_ = std::make_unique<ArmorTarget>(config_, model_, true);
       outpost_->SetEnabled(config_.outpost_enabled, data_);
     }
+    // Route rune projectile contacts to RuneTarget in the same physics step, so the hit
+    // feedback (lights, timers, ring score) is applied before the next step.
+    pool_->SetHitCallback([this](HitEvent& event) {
+      if (rune_ && event.target_type == "rune") rune_->HandleContact(event, data_);
+    });
+    if (mj_name2id(model_, mjOBJ_BODY, "rune_center") >= 0) {
+      rune_ = std::make_unique<RuneTarget>(config_, model_);
+      rune_->SetEnabled(config_.rune_enabled, data_);
+    }
     yaw_continuous_ = config_.yaw_continuous;
     original_diffuse_.assign(model_->light_diffuse, model_->light_diffuse + 3 * model_->nlight);
     original_ambient_.assign(model_->light_ambient, model_->light_ambient + 3 * model_->nlight);
@@ -220,6 +241,7 @@ void Engine::Reset() {
   pool_->Reset(data_);
   if (target_) target_->Reset(data_);
   if (outpost_) outpost_->Reset(data_);
+  if (rune_) rune_->Reset(data_);
   pitch_ = target_pitch_ =
       std::clamp(data_->qpos[pitch_qpos_], config_.pitch_min, config_.pitch_max);
   yaw_ = target_yaw_ = yaw_continuous_ ? data_->qpos[yaw_qpos_]
@@ -305,9 +327,15 @@ void Engine::Step() {
   yaw_ += yaw_delta;
   pitch_velocity_ = pitch_delta / dt;
   yaw_velocity_ = yaw_delta / dt;
+  // Target-control trigger (UI button / /sim/rune_trigger) works in any control mode.
+  if (rune_ && mailbox_.TakeRuneTrigger()) {
+    rune_->Trigger(data_);
+    next_shot_time_ = data_->time;
+  }
   pool_->BeforeStep(data_);
   if (target_) target_->Apply(data_);
   if (outpost_) outpost_->Apply(data_);
+  if (rune_) rune_->Apply(data_);
   ApplyGimbalPose();
   // Only the muzzle pose is needed before mj_step, which evaluates full
   // dynamics itself. Avoid a redundant collision/constraint solve each step.
@@ -324,9 +352,15 @@ void Engine::Step() {
   pool_->AfterStep(data_);
   if (target_) target_->Advance(dt, data_);
   if (outpost_) outpost_->Advance(dt, data_);
+  if (rune_) rune_->Advance(dt, data_);
   ApplyGimbalPose();
   mj_forward(model_, data_);  // Recompute poses at the published timestamp, not the previous step.
   last_time_ = data_->time;
+}
+
+void Engine::ResetStatistics() {
+  pool_->ResetStatistics();
+  if (rune_) rune_->ResetStatistics();
 }
 
 void Engine::SetIntrinsics(const CameraIntrinsics& k) {
@@ -400,6 +434,8 @@ StateFrame Engine::State(const mjData* source) const {
   // Module switches, so the bridge can publish them for the auto-aim pipeline.
   frame.armor_enabled = target_ && target_->Enabled();
   frame.outpost_enabled = outpost_ && outpost_->Enabled();
+  frame.rune_enabled = rune_ && rune_->Enabled();
+  if (rune_) frame.rune = rune_->Snapshot(source);
   frame.base = BodyPose(source, base_id_);
   frame.yaw_link = BodyPose(source, yaw_id_);
   frame.pitch_link = BodyPose(source, pitch_id_);

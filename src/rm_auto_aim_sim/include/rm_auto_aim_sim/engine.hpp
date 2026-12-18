@@ -7,6 +7,7 @@
 #include "rm_auto_aim_sim/camera_model.hpp"
 #include "rm_auto_aim_sim/config.hpp"
 #include "rm_auto_aim_sim/projectile_pool.hpp"
+#include "rm_auto_aim_sim/rune.hpp"
 #include "rm_auto_aim_sim/target.hpp"
 #include "rm_auto_aim_sim/environment.hpp"
 #include "rm_auto_aim_sim/types.hpp"
@@ -21,13 +22,16 @@ class CommandMailbox {
   void SetYaw(double angle);
   void ClearYaw();
   void SetFire(bool enabled);
+  // Target control (not gimbal): starts/restarts one rune activation. Works in any mode.
+  void RequestRuneTrigger();
+  bool TakeRuneTrigger();
   void Apply(const Config& config, double current_pitch, double current_yaw, double& target_pitch,
              double& target_yaw, bool& fire);
 
  private:
   std::mutex mutex_;
   ControlMode mode_ = ControlMode::kManual;
-  bool pitch_valid_ = false, yaw_valid_ = false, fire_ = false;
+  bool pitch_valid_ = false, yaw_valid_ = false, fire_ = false, rune_trigger_ = false;
   double pitch_ = 0, yaw_ = 0;
   std::chrono::steady_clock::time_point pitch_time_, yaw_time_, fire_time_;
 };
@@ -54,9 +58,10 @@ class Engine {
   int CameraId() const { return camera_id_; }
   ArmorTarget* Target() { return target_.get(); }
   ArmorTarget* Outpost() { return outpost_.get(); }
+  RuneTarget* Rune() { return rune_.get(); }
   void SetYawContinuous(bool enabled);
   bool YawContinuous() const { return yaw_continuous_; }
-  void ResetStatistics() { pool_->ResetStatistics(); }
+  void ResetStatistics();
   void SetIntrinsics(const CameraIntrinsics& k);
   CameraIntrinsics Intrinsics() const;
   void SetBrightness(double brightness);
@@ -73,6 +78,7 @@ class Engine {
   mjData* data_ = nullptr;
   std::unique_ptr<ProjectilePool> pool_;
   std::unique_ptr<ArmorTarget> target_, outpost_;
+  std::unique_ptr<RuneTarget> rune_;
   bool yaw_continuous_ = true;
   std::unique_ptr<EnvironmentAppearance> environment_;
   std::vector<float> original_diffuse_, original_ambient_, original_specular_;

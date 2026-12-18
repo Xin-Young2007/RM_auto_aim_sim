@@ -26,6 +26,11 @@ ProjectilePool::ProjectilePool(const Config& config, const mjModel* model)
     const int geom = mj_name2id(model, mjOBJ_GEOM, ("outpost_hitbox_" + std::to_string(i)).c_str());
     if (geom >= 0) geom_to_outpost_[geom] = i;
   }
+  geom_to_rune_.assign(model->ngeom, -1);
+  for (int i = 0; i < 5; ++i) {
+    const int geom = mj_name2id(model, mjOBJ_GEOM, ("rune_hitbox_" + std::to_string(i)).c_str());
+    if (geom >= 0) geom_to_rune_[geom] = i;
+  }
   hits_.reserve(config.projectile_pool_size);
 }
 
@@ -103,23 +108,41 @@ void ProjectilePool::AfterStep(mjData* data) {
       auto& slot = slots_[slot_index];
       if (!slot.active || slot.hit_time >= 0 || contact.dist > 0) continue;
       slot.hit_time = data->time;
-      const char* other = mj_id2name(model_, mjOBJ_GEOM, contact.geom[1 - side]);
+      const int other_geom = contact.geom[1 - side];
+      const char* other = mj_id2name(model_, mjOBJ_GEOM, other_geom);
       HitEvent event;
       event.shot_id = slot.shot_id;
-      event.armor_index = geom_to_armor_[contact.geom[1 - side]];
-      const int outpost_index = geom_to_outpost_[contact.geom[1 - side]];
-      if (outpost_index >= 0) event.armor_index = outpost_index;
-      event.armor_hit = event.armor_index >= 0;
-      event.target_type = event.armor_hit ? (outpost_index >= 0 ? "outpost" : "armor") : "environment";
-      // Only the first contact counts. Old in-flight shots cannot contaminate a reset session.
-      if (event.armor_hit && slot.statistics_epoch == statistics_epoch_) {
-        ++armor_hits_;
-        if (outpost_index >= 0) ++outpost_plate_hits_[outpost_index];
-        else ++plate_hits_[event.armor_index];
-      }
       event.time = data->time;
       event.geom_name = other ? other : "unnamed";
       std::copy(contact.pos, contact.pos + 3, event.position.begin());
+      std::copy(data->qvel + slot.dof_address, data->qvel + slot.dof_address + 3,
+                event.velocity.begin());
+      const int rune_index =
+          other_geom >= 0 && other_geom < static_cast<int>(geom_to_rune_.size())
+              ? geom_to_rune_[other_geom]
+              : -1;
+      if (rune_index >= 0) {
+        // Power Rune contacts are judged by RuneTarget via the Engine hit callback; they
+        // never enter the armor/outpost statistics counters.
+        event.target_type = "rune";
+        event.rune_index = rune_index;
+        event.armor_index = -1;
+        event.armor_hit = false;
+      } else {
+        event.armor_index = geom_to_armor_[other_geom];
+        const int outpost_index = geom_to_outpost_[other_geom];
+        if (outpost_index >= 0) event.armor_index = outpost_index;
+        event.armor_hit = event.armor_index >= 0;
+        event.target_type =
+            event.armor_hit ? (outpost_index >= 0 ? "outpost" : "armor") : "environment";
+        // Only the first contact counts. Old in-flight shots cannot contaminate a reset session.
+        if (event.armor_hit && slot.statistics_epoch == statistics_epoch_) {
+          ++armor_hits_;
+          if (outpost_index >= 0) ++outpost_plate_hits_[outpost_index];
+          else ++plate_hits_[event.armor_index];
+        }
+      }
+      if (hit_callback_) hit_callback_(event);
       // A bounded queue also limits memory if no ROS consumer is present.
       if (hits_.size() < slots_.size()) hits_.push_back(std::move(event));
     }

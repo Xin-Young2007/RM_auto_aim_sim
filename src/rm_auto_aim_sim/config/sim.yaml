@@ -73,7 +73,28 @@ rm_auto_aim_sim:
     outpost_color: "red"           # UI: Color；red 或 blue；独立于 armor 灯条颜色。
     outpost_light_whiteness: 0.06  # UI: LED white mix；灯条混白比例 [0,1]，独立于 armor。
 
-    # ── 6. 物理、状态发布与手动/自动控制 ──────────────────────────
+    # ── 6. 能量机关 POWER RUNE（五臂 72°，靶心半径 0.7 m，RMUC 2027 §5.6.3）────
+    # 模型来自 Rust 模拟器 POWER.glb：五臂、靶面三环/辐条、灯臂灯带、流水箭头与中心 R 标识。
+    # 独立于 ARMOR / OUTPOST 的第三个靶标模块，可单独或组合开启。
+    rune_enabled: true            # UI: Enabled；启动初始状态，运行中可在 POWER RUNE 面板实时勾选切换。
+    rune_x: -1.0                  # UI: Center XYZ [m]；符心世界坐标 X（云台在 -5，即正前方 4 m）。
+    rune_y: 0.0                   # 符心世界坐标 Y。
+    rune_z: 2.6                   # UI: Center XYZ [m]；符心离地高度（规则 2.6 m）；支架随符心移动，底座默认落地。
+    rune_heading: 0.0             # UI: Heading [rad]；符面绕世界 Z 朝向 [-pi,pi]，0 = 正对初始相机（-X）。
+    rune_mode: "big"              # UI: Size；small（小符，匀速 pi/3）/ big（大符，激活中正弦变速，2027 五组双靶）。
+    rune_direction: "random"      # UI: Direction；cw 顺时针 / ccw 逆时针（面朝符面）；random 每局随机（规则）。
+    rune_initial_angle: 0.0       # 0 号臂初始径向角 [rad]（0 = 指向观察者右侧）。
+    rune_color: "blue"            # UI: Color；red / blue。
+    rune_light_whiteness: 0.06    # UI: LED white mix；灯带向白色混合比例 [0,1]，与装甲/前哨站同一算法。
+    rune_auto_start: true         # UI: Auto start；未激活等待后自动进入正在激活（练习模式，类似 Rust 模拟器）。
+    rune_inactive_delay: 1.0      # 未激活/失败恢复/已激活结束后的等待时间 [s, >=0]；auto_start 时到点自动开始。
+    rune_activated_hold: 6.0      # 已激活展示时长 [s]；0 表示按规则增益时长（大符 30~60 s，小符 45 s）停留。
+    rune_failed_hold: 1.5         # 激活失败后的恢复等待 [s, >0]；随后回到未激活。
+    rune_wrong_hit_fails: true    # UI: Strict rules；true = 2027 规则（击中未点亮靶/黑屏期即失败）；false = Rust FUNNY 忽略错靶。
+    rune_seed: 1                  # 随机种子（方向、每两组/次激活的 a/omega、靶位）；0 = 每次启动随机。
+    rune_activation_count: 0      # 大符累计已激活次数初值 [0,2]；>=1 后有效检测半径 105 mm，>=2 后 60 mm。
+
+    # ── 7. 物理、状态发布与手动/自动控制 ──────────────────────────
     physics_timestep: 0.0005       # 物理步长 (0,0.001] s；当前值对应 2000 Hz。
     state_hz: 150.0                # 状态、TF、/clock 发布目标频率 Hz；>0 且不超过物理频率。
     manual_translation_speed: 2.0  # WASD/QE 底座平移速度 >0 m/s。
@@ -94,7 +115,7 @@ rm_auto_aim_sim:
     angle_command_timeout: 0.0     # ROS 角度命令超时 >=0 s；0 持续保持，超时在当前位置停跟踪。
     fire_command_timeout: 0.0      # ROS 开火命令超时 >=0 s；0 保持 true 到 false/切模式/重置。
 
-    # ── 7. 弹丸与连射 ────────────────────────────────────────────
+    # ── 8. 弹丸与连射 ────────────────────────────────────────────
     fire_rate_hz: 15.0             # 连射频率 >0 Hz，且不超过物理频率。
     projectile_speed: 25.0         # 枪口初速 >0 m/s；初速×物理步长不得大于弹丸直径。
     projectile_diameter: 0.017     # 弹丸直径 >0 m（17 mm），不是半径。
@@ -103,7 +124,7 @@ rm_auto_aim_sim:
     projectile_lifetime: 8.0       # 飞行寿命 >0 s，按仿真时间回收。
     projectile_hit_lifetime: 2.0   # 首次接触后保留时长 >0 s；飞行寿命仍会限制总寿命。
 
-    # ── 8. MuJoCo 模型对象绑定（须与场景 XML 的 name 一致）──────────
+    # ── 9. MuJoCo 模型对象绑定（须与场景 XML 的 name 一致）──────────
     model_base_body: "base_link"   # mocap 云台底座 body。
     model_yaw_body: "yaw_link"     # yaw 轴 body。
     model_pitch_body: "pitch_link" # pitch 轴 body。
@@ -113,7 +134,7 @@ rm_auto_aim_sim:
     model_camera_name: "gimbal_camera" # MuJoCo camera。
     model_muzzle_site: "muzzle"    # 枪口 site；弹丸沿该 site 的 +X 方向发射。
 
-    # ── 9. ROS TF 名称（与 XML 对象名独立，不可重复、为空或以 / 开头）─
+    # ── 10. ROS TF 名称（与 XML 对象名独立，不可重复、为空或以 / 开头）─
     frame_world: "world"           # 世界坐标系；x 前、y 左、z 上。
     frame_base: "base_link"             # 云台底座坐标系；保留当前算法使用的 odom 命名。
     frame_yaw: "yaw_link"          # yaw 轴坐标系。
@@ -122,7 +143,7 @@ rm_auto_aim_sim:
     frame_camera_optical: "camera_optical_frame" # 图像光学系；x 右、y 下、z 前。
     frame_muzzle: "muzzle_link"    # 枪口坐标系。
 
-    # ── 10. ROS2 话题（独立运行版不发布/订阅）───────────────────────
+    # ── 11. ROS2 话题（独立运行版不发布/订阅）───────────────────────
     # 图像与 CameraInfo：SensorDataQoS / best effort / depth=2；同帧时间戳一致。
     topic_image: "/image_raw"      # 发布 sensor_msgs/Image，rgb8，无畸变相机图像。
     topic_camera_info: "/camera_info" # 发布 sensor_msgs/CameraInfo，与实际 K 对应。

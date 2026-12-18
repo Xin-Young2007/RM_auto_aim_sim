@@ -67,6 +67,74 @@ std::string JsonString(const std::string& value) {
   output << '"';
   return output.str();
 }
+
+const char* RuneStateName(RuneState state) {
+  switch (state) {
+    case RuneState::kInactive: return "inactive";
+    case RuneState::kActivating: return "activating";
+    case RuneState::kActivated: return "activated";
+    case RuneState::kFailed: return "failed";
+  }
+  return "unknown";
+}
+
+// /sim/rune_state: full RuneSnapshot with stable key names (contract section 8).
+std::string RuneStateJson(const RuneSnapshot& rune) {
+  std::ostringstream out;
+  out << std::setprecision(12);
+  out << "{\"enabled\":" << (rune.enabled ? "true" : "false")
+      << ",\"state\":\"" << RuneStateName(rune.state) << '"'
+      << ",\"mode\":\"" << (rune.big ? "big" : "small") << '"'
+      << ",\"big\":" << (rune.big ? "true" : "false")
+      << ",\"color\":\"" << (rune.color == 0 ? "red" : "blue") << '"'
+      << ",\"direction\":" << rune.direction
+      << ",\"direction_name\":\"" << (rune.direction < 0 ? "cw" : "ccw") << '"'
+      << ",\"direction_sign\":" << rune.direction << ",\"angle\":" << rune.angle
+      << ",\"angular_speed\":" << rune.angular_speed << ",\"center\":[" << rune.center[0] << ','
+      << rune.center[1] << ',' << rune.center[2] << "],\"heading\":" << rune.heading
+      << ",\"big_amplitude\":" << rune.big_amplitude << ",\"big_omega\":" << rune.big_omega
+      << ",\"activating_time\":" << rune.activating_time
+      << ",\"progress\":" << rune.progress << ",\"display_progress\":" << rune.display_progress
+      << ",\"hits\":" << rune.hits << ",\"rings\":[";
+  for (std::size_t i = 0; i < rune.rings.size(); ++i) {
+    if (i) out << ',';
+    out << rune.rings[i];
+  }
+  out << "],\"average_ring\":" << rune.average_ring << ",\"targets\":[" << rune.targets[0] << ','
+      << rune.targets[1] << "],\"arm_hits\":[" << rune.arm_hits[0] << ',' << rune.arm_hits[1] << ','
+      << rune.arm_hits[2] << ',' << rune.arm_hits[3] << ',' << rune.arm_hits[4]
+      << "],\"detection_radius\":" << rune.detection_radius
+      << ",\"target_remaining\":" << rune.target_remaining
+      << ",\"secondary_remaining\":" << rune.secondary_remaining
+      << ",\"global_remaining\":" << rune.global_remaining
+      << ",\"blackout\":" << (rune.blackout ? "true" : "false")
+      << ",\"activation_count\":" << rune.activation_count
+      << ",\"total_activations\":" << rune.total_activations
+      << ",\"gain\":{\"duration\":" << rune.gain_duration
+      << ",\"attack_percent\":" << rune.attack_percent
+      << ",\"defense_percent\":" << rune.defense_percent
+      << ",\"cooling_multiplier\":" << rune.cooling_multiplier
+      << ",\"experience\":" << rune.experience << "},\"last_outcome\":" << JsonString(rune.last_outcome)
+      << ",\"flash_arm\":" << rune.flash_arm << ",\"stats\":{\"contacts\":" << rune.contacts
+      << ",\"accepted_hits\":" << rune.accepted_hits
+      << ",\"rejected_hits\":" << rune.rejected_hits << ",\"hit_rate\":" << rune.hit_rate
+      << ",\"plate_hits\":[" << rune.plate_hits[0] << ',' << rune.plate_hits[1] << ','
+      << rune.plate_hits[2] << ',' << rune.plate_hits[3] << ',' << rune.plate_hits[4] << "]}}";
+  return out.str();
+}
+
+// /sim/rune_hit: one message per rune HitEvent, accepted or rejected.
+std::string RuneHitJson(const HitEvent& hit) {
+  std::ostringstream json;
+  json << std::setprecision(12) << "{\"shot_id\":" << hit.shot_id << ",\"sim_time\":" << hit.time
+       << ",\"arm\":" << hit.rune_index << ",\"rune_hit\":" << (hit.rune_hit ? "true" : "false")
+       << ",\"ring\":" << hit.rune_ring << ",\"radial_mm\":" << hit.rune_radial_mm
+       << ",\"outcome\":" << JsonString(hit.rune_outcome) << ",\"position\":[" << hit.position[0]
+       << ',' << hit.position[1] << ',' << hit.position[2] << "],\"velocity\":[" << hit.velocity[0]
+       << ',' << hit.velocity[1] << ',' << hit.velocity[2]
+       << "],\"target_type\":" << JsonString(hit.target_type) << '}';
+  return json.str();
+}
 }  // namespace
 
 struct RosBridge::Impl {
@@ -79,15 +147,15 @@ struct RosBridge::Impl {
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_states;
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr pitch, yaw, camera_fps, hit_rate;
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr shot_count, hit_count;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr hit_event, statistics;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr hit_event, statistics, rune_state, rune_hit;
   // Latched module switches: a late-joining vision node still learns the current scene.
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr armor_enabled, outpost_enabled;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr armor_enabled, outpost_enabled, rune_enabled;
   bool enable_state_sent = false;
-  bool last_armor_enabled = false, last_outpost_enabled = false;
+  bool last_armor_enabled = false, last_outpost_enabled = false, last_rune_enabled = false;
   rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock;
   rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr tf, tf_static;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr pitch_command, yaw_command;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr fire_command;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr fire_command, rune_trigger;
 };
 
 RosBridge::RosBridge(int argc, char** argv, Config& config) {
@@ -123,6 +191,8 @@ RosBridge::RosBridge(int argc, char** argv, Config& config) {
       node->create_publisher<std_msgs::msg::Bool>("/sim/armor_enabled", latched_qos);
   impl_->outpost_enabled =
       node->create_publisher<std_msgs::msg::Bool>("/sim/outpost_enabled", latched_qos);
+  impl_->rune_enabled =
+      node->create_publisher<std_msgs::msg::Bool>("/sim/rune_enabled", latched_qos);
   const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(2);
   impl_->image = node->create_publisher<sensor_msgs::msg::Image>(config.topic_image, sensor_qos);
   impl_->camera_info =
@@ -134,6 +204,8 @@ RosBridge::RosBridge(int argc, char** argv, Config& config) {
       node->create_publisher<sensor_msgs::msg::JointState>(config.topic_joint_states, 10);
   impl_->shot_count = node->create_publisher<std_msgs::msg::UInt64>(config.topic_shot_count, 10);
   impl_->hit_event = node->create_publisher<std_msgs::msg::String>(config.topic_hit_event, 20);
+  impl_->rune_state = node->create_publisher<std_msgs::msg::String>("/sim/rune_state", 10);
+  impl_->rune_hit = node->create_publisher<std_msgs::msg::String>("/sim/rune_hit", 20);
   impl_->clock = node->create_publisher<rosgraph_msgs::msg::Clock>(config.topic_clock,
                                                                    rclcpp::QoS(1).best_effort());
   impl_->tf = node->create_publisher<tf2_msgs::msg::TFMessage>(config.topic_tf, rclcpp::QoS(100));
@@ -157,6 +229,13 @@ void RosBridge::Attach(CommandMailbox& mailbox, const StateFrame& state) {
   impl_->fire_command = node->create_subscription<std_msgs::msg::Bool>(
       impl_->config.topic_fire_command, command_qos,
       [&mailbox](std_msgs::msg::Bool::ConstSharedPtr message) { mailbox.SetFire(message->data); });
+  // Target control (not gimbal): true starts/restarts one rune activation in any mode.
+  // false is ignored. The mailbox flag is consumed by Engine::Step under the physics mutex.
+  impl_->rune_trigger = node->create_subscription<std_msgs::msg::Bool>(
+      "/sim/rune_trigger", command_qos,
+      [&mailbox](std_msgs::msg::Bool::ConstSharedPtr message) {
+        if (message->data) mailbox.RequestRuneTrigger();
+      });
   const auto& config = impl_->config;
   tf2_msgs::msg::TFMessage fixed;
   fixed.transforms = {Transform(config.frame_pitch, config.frame_camera, state.pitch_link,
@@ -222,16 +301,30 @@ void RosBridge::PublishState(const StateFrame& state, const std::vector<HitEvent
     impl_->outpost_enabled->publish(enabled);
     impl_->last_outpost_enabled = state.outpost_enabled;
   }
+  if (!impl_->enable_state_sent || state.rune_enabled != impl_->last_rune_enabled) {
+    std_msgs::msg::Bool enabled;
+    enabled.data = state.rune_enabled;
+    impl_->rune_enabled->publish(enabled);
+    impl_->last_rune_enabled = state.rune_enabled;
+  }
   impl_->enable_state_sent = true;
   angle.data = state.hit_rate;
   impl_->hit_rate->publish(angle);
+  std_msgs::msg::String rune_state;
+  rune_state.data = RuneStateJson(state.rune);
+  impl_->rune_state->publish(rune_state);
   std::ostringstream totals;
   totals << "{\"epoch\":" << state.statistics_epoch << ",\"shots\":" << state.statistics_shots
          << ",\"hits\":" << state.armor_hits << ",\"hit_rate\":" << state.hit_rate
          << ",\"plate_hits\":[" << state.plate_hits[0] << ',' << state.plate_hits[1] << ','
          << state.plate_hits[2] << ',' << state.plate_hits[3]
          << "],\"outpost_plate_hits\":[" << state.outpost_plate_hits[0] << ','
-         << state.outpost_plate_hits[1] << ',' << state.outpost_plate_hits[2] << "]}";
+         << state.outpost_plate_hits[1] << ',' << state.outpost_plate_hits[2]
+         << "],\"rune_hits\":" << state.rune.accepted_hits
+         << ",\"rune_rate\":" << std::setprecision(12) << state.rune.hit_rate
+         << ",\"rune_plate_hits\":[" << state.rune.plate_hits[0] << ',' << state.rune.plate_hits[1]
+         << ',' << state.rune.plate_hits[2] << ',' << state.rune.plate_hits[3] << ','
+         << state.rune.plate_hits[4] << "]}";
   std_msgs::msg::String statistics;
   statistics.data = totals.str();
   impl_->statistics->publish(statistics);
@@ -242,10 +335,23 @@ void RosBridge::PublishState(const StateFrame& state, const std::vector<HitEvent
          << ",\"target_type\":" << JsonString(hit.target_type)
          << ",\"armor_index\":" << hit.armor_index << ",\"geom\":" << JsonString(hit.geom_name)
          << ",\"position\":[" << hit.position[0] << ',' << hit.position[1] << ',' << hit.position[2]
-         << "]}";
+         << "]";
+    // Rune-only keys are appended so armor/outpost/environment output stays byte-identical.
+    if (hit.target_type == "rune") {
+      json << ",\"rune_index\":" << hit.rune_index
+           << ",\"rune_hit\":" << (hit.rune_hit ? "true" : "false")
+           << ",\"rune_ring\":" << hit.rune_ring << ",\"rune_radial_mm\":" << hit.rune_radial_mm
+           << ",\"rune_outcome\":" << JsonString(hit.rune_outcome);
+    }
+    json << '}';
     std_msgs::msg::String message;
     message.data = json.str();
     impl_->hit_event->publish(message);
+    if (hit.target_type == "rune") {
+      std_msgs::msg::String rune_message;
+      rune_message.data = RuneHitJson(hit);
+      impl_->rune_hit->publish(rune_message);
+    }
   }
 }
 

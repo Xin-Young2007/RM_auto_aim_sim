@@ -1,0 +1,250 @@
+<mujoco model="power_rune">
+  <!--
+    Power Rune (能量机关) — 2027 rules, visual model extracted from the Rust simulator
+    at_vision_simulator/src/assets/POWER.glb (FACE_1 red/small side; five-arm windmill).
+    Generated assets: rune_mesh/*.obj from tools/export_rune_mesh.py; see that script for
+    the exact node/material mapping, face/arm frames and the +1 mm R glyph z offset.
+
+    Frame: face-local origin = rune centre, +X = viewer right, +Y = up, +Z = front.
+    Default rune_center pos="-1 0 2.6" quat="0.5 0.5 -0.5 -0.5": local +Z -> world -X
+    (towards the initial camera), +Y -> world +Z, +X -> world -Y.
+    rune_rotor spins about local +Z (joint rune_spin); rune_hub (R mark) and rune_pedestal
+    do not spin. Arms: r = 0.700 m, 72 deg apart; arm-local +X radial, +Y tangential, +Z front.
+
+    Geometry from POWER.glb: target plate diameter 0.300 m (hit cylinder r = 0.150 m);
+    arm board 0.382 x 0.372 m; R mark ~0.079 x 0.091 m at local z ~ +0.17 m; pedestal floor
+    base bottom at local y = -2.6 m (world z = 0 at default rune_center z = 2.6).
+
+    Visual driving (RuneTarget): every toggleable geom owns a unique material -> hidden is
+    mat_rgba alpha 0 + mat_emission 0; visible is team colour (blended towards white by
+    rune_light_whiteness), alpha 1, emission 1. Always-visible dark parts share rune_dark.
+    Toggle geoms default to hidden and R unpowered visible => raw load shows Inactive.
+    The 5 progress segment boxes cover the LEGGING_1 solid bar (hub -> target order) and sit
+    at arm-local z 0.012..0.015, in front of the V frame / solid bar / chevrons.
+  -->
+  <asset>
+    <!-- meshes: single material per OBJ, right-hand winding, v + f only -->
+    <mesh name="rune_pedestal" file="rune_mesh/pedestal.obj"/>  <!-- root BASE: pedestal platform + backboard, bottom at y=-2.6 -->
+    <mesh name="rune_rotor_frame" file="rune_mesh/rotor_frame.obj"/>  <!-- FACE_1_BASE: rotating 5-arm windmill frame -->
+    <mesh name="rune_target_disabled" file="rune_mesh/target_disabled.obj"/>  <!-- T1 DISABLED dark target plate (mat0) -->
+    <mesh name="rune_target_active" file="rune_mesh/target_active.obj"/>  <!-- T1 ACTIVE glow rings/spokes/centre (mat1) -->
+    <mesh name="rune_target_activated" file="rune_mesh/target_activated.obj"/>  <!-- T1 ACTIVATED outer ring (mat1) -->
+    <mesh name="rune_target_completed" file="rune_mesh/target_completed.obj"/>  <!-- T1 COMPLETED centre ring (mat1) -->
+    <mesh name="rune_padding" file="rune_mesh/padding.obj"/>  <!-- T1 PADDING arm board (mat1) -->
+    <mesh name="rune_legging_1" file="rune_mesh/legging_1.obj"/>  <!-- T1 LEGGING_1 V frame + solid bar (mat1) -->
+    <mesh name="rune_legging_2" file="rune_mesh/legging_2.obj"/>  <!-- T1 LEGGING_2 mid arm rails (mat1) -->
+    <mesh name="rune_legging_3" file="rune_mesh/legging_3.obj"/>  <!-- T1 LEGGING_3 outer arm rails (mat1) -->
+    <mesh name="rune_arrows" file="rune_mesh/arrows.obj"/>  <!-- T1 LEGGING_PROGRESSING chevrons (mat1) -->
+    <mesh name="rune_r_padding" file="rune_mesh/r_padding.obj"/>  <!-- R_PADDING dark plaque (mat0) -->
+    <mesh name="rune_r_powered" file="rune_mesh/r_powered.obj"/>  <!-- R_POWERED glyph (mat1) -->
+    <mesh name="rune_r_unpowered" file="rune_mesh/r_unpowered.obj"/>  <!-- R_UNPOWERED glyph (mat0) -->
+
+    <!-- always-visible dark material (pedestal, rotor frame, disabled plates, R plaque) -->
+    <material name="rune_dark" rgba="0.035 0.035 0.04 1" specular="0.3"/>
+    <!-- toggleable materials (unique per toggle geom; default hidden except R unpowered) -->
+    <material name="rune_mat_r_powered" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_r_unpowered" rgba="0.05 0.05 0.05 1" emission="0" specular="0"/>
+    <material name="rune_mat_t0_active" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_activated" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_completed" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_padding" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_legging_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_legging_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_legging_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_arrows" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_progress_0" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_progress_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_progress_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_progress_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t0_progress_4" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_active" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_activated" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_completed" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_padding" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_legging_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_legging_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_legging_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_arrows" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_progress_0" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_progress_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_progress_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_progress_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t1_progress_4" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_active" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_activated" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_completed" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_padding" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_legging_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_legging_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_legging_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_arrows" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_progress_0" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_progress_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_progress_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_progress_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t2_progress_4" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_active" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_activated" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_completed" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_padding" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_legging_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_legging_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_legging_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_arrows" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_progress_0" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_progress_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_progress_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_progress_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t3_progress_4" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_active" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_activated" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_completed" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_padding" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_legging_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_legging_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_legging_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_arrows" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_progress_0" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_progress_1" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_progress_2" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_progress_3" rgba="0 0 0 0" emission="0" specular="0"/>
+    <material name="rune_mat_t4_progress_4" rgba="0 0 0 0" emission="0" specular="0"/>
+  </asset>
+
+  <worldbody>
+    <body name="rune_center" mocap="true" pos="-1 0 2.6" quat="0.5 0.5 -0.5 -0.5">
+      <!-- fixed pedestal: floor base bottom at local y = -2.6 => world z = 0 -->
+      <body name="rune_pedestal">
+        <geom name="rune_pedestal_mesh" type="mesh" mesh="rune_pedestal" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+      </body>
+      <!-- fixed hub: R centre mark at local z ~ +0.17, does not spin with the rotor -->
+      <body name="rune_hub">
+        <geom name="rune_r_padding" type="mesh" mesh="rune_r_padding" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_r_powered" type="mesh" mesh="rune_r_powered" material="rune_mat_r_powered" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_r_unpowered" type="mesh" mesh="rune_r_unpowered" material="rune_mat_r_unpowered" contype="0" conaffinity="0" group="2"/>
+      </body>
+      <!-- rotating 5-arm windmill; arms at r = 0.7 m, 72 deg apart -->
+      <body name="rune_rotor">
+        <joint name="rune_spin" type="hinge" axis="0 0 1" limited="false" damping="0"/>
+        <!-- explicit tiny inertia: the rotor is driven kinematically by RuneTarget; COM on axis -->
+        <inertial pos="0 0 0" mass="0.05" diaginertia="0.002 0.002 0.002"/>
+        <geom name="rune_frame_mesh" type="mesh" mesh="rune_rotor_frame" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+
+      <body name="rune_arm_0" pos="0.700000000 0.000000000 0" quat="1 0 0 0">
+        <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
+        <!-- always-visible dark target plate -->
+        <geom name="rune_t0_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
+        <geom name="rune_t0_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t0_active" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t0_activated" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_target_completed" type="mesh" mesh="rune_target_completed" material="rune_mat_t0_completed" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_padding" type="mesh" mesh="rune_padding" material="rune_mat_t0_padding" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_legging_1" type="mesh" mesh="rune_legging_1" material="rune_mat_t0_legging_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_legging_2" type="mesh" mesh="rune_legging_2" material="rune_mat_t0_legging_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_legging_3" type="mesh" mesh="rune_legging_3" material="rune_mat_t0_legging_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_arrows" type="mesh" mesh="rune_arrows" material="rune_mat_t0_arrows" contype="0" conaffinity="0" group="2"/>
+        <!-- 5 progress segments covering the LEGGING_1 solid bar (hub -> target), z 0.012..0.015 -->
+        <geom name="rune_t0_progress_0" type="box" pos="-0.5245 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t0_progress_0" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_progress_1" type="box" pos="-0.4933 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t0_progress_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_progress_2" type="box" pos="-0.4619 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t0_progress_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_progress_3" type="box" pos="-0.4306 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t0_progress_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_progress_4" type="box" pos="-0.3993 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t0_progress_4" contype="0" conaffinity="0" group="2"/>
+        <!-- hit cylinder at target centre: r = 0.150 m, half-height 0.010 m -->
+        <geom name="rune_hitbox_0" type="cylinder" pos="0 0 0" size="0.150 0.010" contype="1" conaffinity="2" group="3" rgba="0 0 0 0" solref=".002 1" friction=".3 .005 .0001"/>
+      </body>
+
+      <body name="rune_arm_1" pos="0.216311896 0.665739561 0" quat="0.809016994375 0 0 0.587785252292">
+        <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
+        <!-- always-visible dark target plate -->
+        <geom name="rune_t1_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
+        <geom name="rune_t1_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t1_active" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t1_activated" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_target_completed" type="mesh" mesh="rune_target_completed" material="rune_mat_t1_completed" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_padding" type="mesh" mesh="rune_padding" material="rune_mat_t1_padding" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_legging_1" type="mesh" mesh="rune_legging_1" material="rune_mat_t1_legging_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_legging_2" type="mesh" mesh="rune_legging_2" material="rune_mat_t1_legging_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_legging_3" type="mesh" mesh="rune_legging_3" material="rune_mat_t1_legging_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_arrows" type="mesh" mesh="rune_arrows" material="rune_mat_t1_arrows" contype="0" conaffinity="0" group="2"/>
+        <!-- 5 progress segments covering the LEGGING_1 solid bar (hub -> target), z 0.012..0.015 -->
+        <geom name="rune_t1_progress_0" type="box" pos="-0.5245 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t1_progress_0" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_progress_1" type="box" pos="-0.4933 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t1_progress_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_progress_2" type="box" pos="-0.4619 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t1_progress_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_progress_3" type="box" pos="-0.4306 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t1_progress_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_progress_4" type="box" pos="-0.3993 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t1_progress_4" contype="0" conaffinity="0" group="2"/>
+        <!-- hit cylinder at target centre: r = 0.150 m, half-height 0.010 m -->
+        <geom name="rune_hitbox_1" type="cylinder" pos="0 0 0" size="0.150 0.010" contype="1" conaffinity="2" group="3" rgba="0 0 0 0" solref=".002 1" friction=".3 .005 .0001"/>
+      </body>
+
+      <body name="rune_arm_2" pos="-0.566311896 0.411449677 0" quat="0.309016994375 0 0 0.951056516295">
+        <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
+        <!-- always-visible dark target plate -->
+        <geom name="rune_t2_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
+        <geom name="rune_t2_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t2_active" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t2_activated" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_target_completed" type="mesh" mesh="rune_target_completed" material="rune_mat_t2_completed" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_padding" type="mesh" mesh="rune_padding" material="rune_mat_t2_padding" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_legging_1" type="mesh" mesh="rune_legging_1" material="rune_mat_t2_legging_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_legging_2" type="mesh" mesh="rune_legging_2" material="rune_mat_t2_legging_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_legging_3" type="mesh" mesh="rune_legging_3" material="rune_mat_t2_legging_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_arrows" type="mesh" mesh="rune_arrows" material="rune_mat_t2_arrows" contype="0" conaffinity="0" group="2"/>
+        <!-- 5 progress segments covering the LEGGING_1 solid bar (hub -> target), z 0.012..0.015 -->
+        <geom name="rune_t2_progress_0" type="box" pos="-0.5245 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t2_progress_0" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_progress_1" type="box" pos="-0.4933 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t2_progress_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_progress_2" type="box" pos="-0.4619 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t2_progress_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_progress_3" type="box" pos="-0.4306 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t2_progress_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_progress_4" type="box" pos="-0.3993 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t2_progress_4" contype="0" conaffinity="0" group="2"/>
+        <!-- hit cylinder at target centre: r = 0.150 m, half-height 0.010 m -->
+        <geom name="rune_hitbox_2" type="cylinder" pos="0 0 0" size="0.150 0.010" contype="1" conaffinity="2" group="3" rgba="0 0 0 0" solref=".002 1" friction=".3 .005 .0001"/>
+      </body>
+
+      <body name="rune_arm_3" pos="-0.566311896 -0.411449677 0" quat="-0.309016994375 0 0 0.951056516295">
+        <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
+        <!-- always-visible dark target plate -->
+        <geom name="rune_t3_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
+        <geom name="rune_t3_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t3_active" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t3_activated" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_target_completed" type="mesh" mesh="rune_target_completed" material="rune_mat_t3_completed" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_padding" type="mesh" mesh="rune_padding" material="rune_mat_t3_padding" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_legging_1" type="mesh" mesh="rune_legging_1" material="rune_mat_t3_legging_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_legging_2" type="mesh" mesh="rune_legging_2" material="rune_mat_t3_legging_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_legging_3" type="mesh" mesh="rune_legging_3" material="rune_mat_t3_legging_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_arrows" type="mesh" mesh="rune_arrows" material="rune_mat_t3_arrows" contype="0" conaffinity="0" group="2"/>
+        <!-- 5 progress segments covering the LEGGING_1 solid bar (hub -> target), z 0.012..0.015 -->
+        <geom name="rune_t3_progress_0" type="box" pos="-0.5245 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t3_progress_0" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_progress_1" type="box" pos="-0.4933 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t3_progress_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_progress_2" type="box" pos="-0.4619 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t3_progress_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_progress_3" type="box" pos="-0.4306 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t3_progress_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_progress_4" type="box" pos="-0.3993 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t3_progress_4" contype="0" conaffinity="0" group="2"/>
+        <!-- hit cylinder at target centre: r = 0.150 m, half-height 0.010 m -->
+        <geom name="rune_hitbox_3" type="cylinder" pos="0 0 0" size="0.150 0.010" contype="1" conaffinity="2" group="3" rgba="0 0 0 0" solref=".002 1" friction=".3 .005 .0001"/>
+      </body>
+
+      <body name="rune_arm_4" pos="0.216311896 -0.665739561 0" quat="-0.809016994375 0 0 0.587785252292">
+        <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
+        <!-- always-visible dark target plate -->
+        <geom name="rune_t4_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
+        <geom name="rune_t4_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t4_active" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t4_activated" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_target_completed" type="mesh" mesh="rune_target_completed" material="rune_mat_t4_completed" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_padding" type="mesh" mesh="rune_padding" material="rune_mat_t4_padding" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_legging_1" type="mesh" mesh="rune_legging_1" material="rune_mat_t4_legging_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_legging_2" type="mesh" mesh="rune_legging_2" material="rune_mat_t4_legging_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_legging_3" type="mesh" mesh="rune_legging_3" material="rune_mat_t4_legging_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_arrows" type="mesh" mesh="rune_arrows" material="rune_mat_t4_arrows" contype="0" conaffinity="0" group="2"/>
+        <!-- 5 progress segments covering the LEGGING_1 solid bar (hub -> target), z 0.012..0.015 -->
+        <geom name="rune_t4_progress_0" type="box" pos="-0.5245 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t4_progress_0" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_progress_1" type="box" pos="-0.4933 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t4_progress_1" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_progress_2" type="box" pos="-0.4619 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t4_progress_2" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_progress_3" type="box" pos="-0.4306 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t4_progress_3" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_progress_4" type="box" pos="-0.3993 -0.0019 0.0135" size="0.01525 0.0301 0.0015" material="rune_mat_t4_progress_4" contype="0" conaffinity="0" group="2"/>
+        <!-- hit cylinder at target centre: r = 0.150 m, half-height 0.010 m -->
+        <geom name="rune_hitbox_4" type="cylinder" pos="0 0 0" size="0.150 0.010" contype="1" conaffinity="2" group="3" rgba="0 0 0 0" solref=".002 1" friction=".3 .005 .0001"/>
+      </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

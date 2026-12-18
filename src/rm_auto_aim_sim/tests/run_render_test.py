@@ -41,8 +41,20 @@ if result == 0:
     library.RunOutpostRenderProbe.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
     library.RunOutpostRenderProbe.restype = ctypes.c_int
     result = library.RunOutpostRenderProbe(os.fsencode(args.config), os.fsencode(args.output + ".outpost.ppm"))
+if result == 0:
+    # Full Power Rune state sweep through the real CameraRenderer (inactive, small, big
+    # groups/secondary/blackout/activated, failed, red, enable/disable, wide views) with
+    # material-map + pixel + snapshot assertions; writes rune_report.txt next to the PNGs.
+    rune_dir = args.output + ".rune"
+    library.RunRuneRenderProbe.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    library.RunRuneRenderProbe.restype = ctypes.c_int
+    result = library.RunRuneRenderProbe(os.fsencode(args.config), os.fsencode(rune_dir))
 # Preview images for a browser without adding a runtime image dependency.
-for source in Path(args.output).parent.glob(Path(args.output).name + "*.ppm"):
+sources = list(Path(args.output).parent.glob(Path(args.output).name + "*.ppm"))
+rune_dir = Path(args.output + ".rune")
+if rune_dir.is_dir():
+    sources += sorted(rune_dir.glob("*.ppm"))
+for source in sources:
     magic, dimensions, maximum, pixels = source.read_bytes().split(b"\n", 3)
     width, height = (int(value) for value in dimensions.split())
     if magic != b"P6" or maximum != b"255" or len(pixels) != width * height * 3:
@@ -56,6 +68,6 @@ for source in Path(args.output).parent.glob(Path(args.output).name + "*.ppm"):
     png = (b"\x89PNG\r\n\x1a\n" +
            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
            chunk(b"IDAT", zlib.compress(scanlines, 6)) + chunk(b"IEND", b""))
-    source.with_suffix(source.suffix + ".png").write_bytes(png)
+    source.with_suffix(".png").write_bytes(png)
 context.free()
 raise SystemExit(result)

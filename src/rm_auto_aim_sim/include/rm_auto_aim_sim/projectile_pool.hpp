@@ -2,6 +2,8 @@
 
 #include <mujoco/mujoco.h>
 
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "rm_auto_aim_sim/config.hpp"
@@ -22,6 +24,9 @@ class ProjectilePool {
   std::uint64_t ExhaustedCount() const { return exhausted_count_; }
   std::vector<HitEvent> TakeHitEvents();
   void ResetStatistics();
+  // Invoked for every newly recorded first-contact event before it is queued, so the
+  // Engine can hand rune contacts to RuneTarget immediately (same physics step).
+  void SetHitCallback(std::function<void(HitEvent&)> callback) { hit_callback_ = std::move(callback); }
   std::uint64_t StatisticsShots() const { return statistics_shots_; }
   std::uint64_t ArmorHits() const { return armor_hits_; }
   std::uint64_t StatisticsEpoch() const { return statistics_epoch_; }
@@ -50,7 +55,8 @@ class ProjectilePool {
   std::uint64_t statistics_shots_ = 0, armor_hits_ = 0, statistics_epoch_ = 0;
   std::array<std::uint64_t, 4> plate_hits_{};
   std::array<std::uint64_t, 3> outpost_plate_hits_{};
-  std::vector<int> geom_to_armor_, geom_to_outpost_;
+  std::vector<int> geom_to_armor_, geom_to_outpost_, geom_to_rune_;
+  std::function<void(HitEvent&)> hit_callback_;
 };
 
 }  // namespace rm_auto_aim_sim

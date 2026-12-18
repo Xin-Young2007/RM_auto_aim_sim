@@ -14,6 +14,53 @@ struct Pose {
   std::array<double, 4> quaternion{1, 0, 0, 0};  // MuJoCo order: w,x,y,z.
 };
 
+// Power Rune (energy mechanism) state. Rules: RMUC 2027 section 5.6.3.
+enum class RuneState { kInactive = 0, kActivating = 1, kActivated = 2, kFailed = 3 };
+
+struct RuneSnapshot {
+  bool enabled = false;
+  RuneState state = RuneState::kInactive;
+  bool big = false;
+  int color = 1;              // 0 red, 1 blue
+  int direction = -1;         // -1 clockwise, +1 counter-clockwise (seen facing the rune)
+  double angle = 0.0;         // current rotor angle [rad], wrapped to (-pi, pi]
+  double angular_speed = 0.0; // signed instantaneous rotor speed [rad/s]
+  // Big-rune variable rotation while activating: speed = dir*(a*sin(omega*t)+b),
+  // b = 2.090-a. Zero/meaningless outside an activating big rune.
+  double big_amplitude = 0.0;
+  double big_omega = 0.0;
+  double activating_time = 0.0;  // t since entering activating [s]
+  std::array<double, 3> center{};
+  double heading = 0.0;       // face yaw about world Z [rad]; 0 faces -X
+  int progress = 0;           // completed groups 0..5
+  int display_progress = 0;   // progress shown on arm lights (progress-1 during big secondary window)
+  int hits = 0;               // accepted hits in this activation
+  std::vector<int> rings;     // ring count of every accepted hit, in order
+  double average_ring = 0.0;
+  std::array<int, 2> targets{-1, -1};  // highlighted arm indices (-1 = none)
+  std::array<int, 5> arm_hits{};       // accepted hits per arm in this activation
+  double detection_radius = 0.150;     // effective hit radius [m] (big shrink: 0.105 / 0.060)
+  double target_remaining = 0.0;       // primary 2.5 s window remaining [s]
+  double secondary_remaining = 0.0;    // big 1.0 s second-target window remaining [s]
+  double global_remaining = 0.0;       // 20 s activation window remaining [s]
+  bool blackout = false;               // 200 ms dark gap between groups
+  int activation_count = 0;            // cumulative big-rune activations (for detection shrink)
+  int total_activations = 0;           // cumulative successful activations (small + big)
+  double gain_duration = 0.0;          // rule gain duration [s]
+  int attack_percent = 0;              // 0 = not applicable
+  int defense_percent = 0;
+  int cooling_multiplier = 0;          // 0 = none
+  int experience = 0;
+  std::string last_outcome;            // activated / target_timeout / global_timeout / wrong_blade / ...
+  int flash_arm = -1;                  // arm currently flashing after an accepted hit
+  // Rune-only hit statistics for the current statistics epoch.
+  std::uint64_t contacts = 0;          // front-side contacts with a rune target hitbox
+  std::uint64_t accepted_hits = 0;     // contacts accepted by the rune state machine
+  std::array<std::uint64_t, 5> plate_hits{};
+  std::uint64_t rejected_hits = 0;     // contacts - accepted_hits
+  double hit_rate = 0.0;               // accepted_hits / contacts
+};
+
 struct HitEvent {
   std::uint64_t shot_id = 0;
   double time = 0;
@@ -22,6 +69,14 @@ struct HitEvent {
   std::string target_type = "environment";
   std::string geom_name;
   std::array<double, 3> position{};
+  std::array<double, 3> velocity{};
+  // Power Rune contact details (target_type == "rune"). Filled by ProjectilePool and,
+  // for rune_hit / rune_ring / rune_outcome / rune_radial_mm, by RuneTarget::HandleContact.
+  int rune_index = -1;
+  bool rune_hit = false;
+  int rune_ring = 0;
+  double rune_radial_mm = 0;
+  std::string rune_outcome;
 };
 
 struct StateFrame {
@@ -42,6 +97,8 @@ struct StateFrame {
   // auto-aim pipeline can follow the scene instead of needing a YAML edit and restart.
   bool armor_enabled = true;
   bool outpost_enabled = false;
+  bool rune_enabled = false;
+  RuneSnapshot rune;
   ControlMode mode = ControlMode::kManual;
   Pose base, yaw_link, pitch_link, camera_link, optical, muzzle;
 };
