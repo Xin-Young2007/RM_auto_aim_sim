@@ -307,11 +307,14 @@ const char* ArmLabel(int arm) {
 }
 
 // Shorten a RuneSnapshot outcome for the readout so every line stays within 20 characters.
-const char* ShortOutcome(const std::string& outcome) {
+// "wrong_blade" is the Rust FUNNY ignored hit while the rune keeps activating, and the
+// strict-rule failure reason once the rune actually entered Failed.
+const char* ShortOutcome(const std::string& outcome, RuneState state) {
   if (outcome.empty()) return "-";
   if (outcome == "target_timeout") return "timeout";
   if (outcome == "global_timeout") return "global timeout";
-  if (outcome == "wrong_blade") return "wrong target";
+  if (outcome == "wrong_blade")
+    return state == RuneState::kFailed ? "wrong target" : "ignored hit";
   if (outcome == "outside_detection") return "outside det.";
   if (outcome == "activated_state") return "act. state";
   return outcome.c_str();
@@ -320,12 +323,12 @@ const char* ShortOutcome(const std::string& outcome) {
 // Refresh the 10-line POWER RUNE state readout. Labels are ASCII because the UI has no CJK
 // font. At the default 1280x720 window the STATIC value column shows about 21 characters, so
 // every line is kept within 20 characters (the mjMAXUINAME=40 slot is not the visible limit).
-// "*" after the state marks the 200 ms blackout gap between groups.
+// Rust-style hit feedback has no blackout gap and no hit flash, so the state line carries no
+// marker and the detection line carries no flash arm.
 void UpdateRuneReadout(mujoco::Simulate* sim, const RuneSnapshot& rune) {
   auto& text = sim->ui1.sect[rune_section].item[kRuneStateItem].multi;
-  // 0: state, with "*" during the blackout gap (the Size select above shows small/big)
-  std::snprintf(text.name[0], mjMAXUINAME, "State: %s%s", RuneStateLabel(rune.state),
-                rune.blackout && rune.state == RuneState::kActivating ? "*" : "");
+  // 0: state (the Size select above shows small/big)
+  std::snprintf(text.name[0], mjMAXUINAME, "State: %s", RuneStateLabel(rune.state));
   // 1: completed groups and accepted hits
   std::snprintf(text.name[1], mjMAXUINAME, "Prog %d/5 hits %d", rune.progress, rune.hits);
   // 2: ring scores, last four; ".." marks older rings that no longer fit the column
@@ -350,7 +353,7 @@ void UpdateRuneReadout(mujoco::Simulate* sim, const RuneSnapshot& rune) {
   std::snprintf(text.name[4], mjMAXUINAME, "Targets A%s B%s", ArmLabel(rune.targets[0]),
                 ArmLabel(rune.targets[1]));
   // 5: primary 2.5 s hit window and big secondary 1.0 s window
-  if (rune.state == RuneState::kActivating && !rune.blackout) {
+  if (rune.state == RuneState::kActivating) {
     if (rune.secondary_remaining > 0)
       std::snprintf(text.name[5], mjMAXUINAME, "Win %.2f  Sec %.2f", rune.target_remaining,
                     rune.secondary_remaining);
@@ -359,19 +362,18 @@ void UpdateRuneReadout(mujoco::Simulate* sim, const RuneSnapshot& rune) {
   } else {
     std::snprintf(text.name[5], mjMAXUINAME, "Win -  Sec -");
   }
-  // 6: global 20 s activation window ("*" in the state line marks the blackout gap)
+  // 6: global 20 s activation window
   if (rune.state == RuneState::kActivating)
     std::snprintf(text.name[6], mjMAXUINAME, "Global %.2f", rune.global_remaining);
   else
     std::snprintf(text.name[6], mjMAXUINAME, "Global -");
-  // 7: effective detection radius (big shrink 150/105/60 mm) and hit-flash arm
-  std::snprintf(text.name[7], mjMAXUINAME, "Det %.3fm Fl %s", rune.detection_radius,
-                ArmLabel(rune.flash_arm));
+  // 7: effective detection radius (big shrink 150/105/60 mm); Rust feedback has no flash arm
+  std::snprintf(text.name[7], mjMAXUINAME, "Det %.3fm", rune.detection_radius);
   // 8: cumulative big activations (drives the radius shrink) and total activations
   std::snprintf(text.name[8], mjMAXUINAME, "Count %d/2  runs %d", rune.activation_count,
                 rune.total_activations);
   // 9: last outcome, using short names for the long rule reasons
-  std::snprintf(text.name[9], mjMAXUINAME, "Last: %s", ShortOutcome(rune.last_outcome));
+  std::snprintf(text.name[9], mjMAXUINAME, "Last: %s", ShortOutcome(rune.last_outcome, rune.state));
 }
 }  // namespace
 
@@ -487,7 +489,7 @@ void AddViewerMenu(mujoco::Simulate* sim) {
       {mjITEM_CHECKINT, "Strict rules", 1, &rune_strict_ui},
       {mjITEM_STATIC, "State", 1, nullptr,
        "State: -\nProg 0/5 hits 0\nRings -\nAvg - spd +0.00\nTargets A- B-\nWin -  Sec -\n"
-       "Global -\nDet 0.150m Fl -\nCount 0/2  runs 0\nLast: -"},
+       "Global -\nDet 0.150m\nCount 0/2  runs 0\nLast: -"},
       {mjITEM_STATIC, "Geometry", 1, nullptr, "5 arms / 72 deg\nR 0.70 m, target 308\nRMUC 2027 rules"},
       {mjITEM_CHECKINT, "Enabled", 1, &rune_enabled_ui},
       {mjITEM_SECTION, "ARMOR (4 PLATES)", 1},

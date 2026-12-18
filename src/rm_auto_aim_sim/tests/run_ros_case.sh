@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end ROS2 checks for the Power Rune module.
-# Usage: tests/run_ros_case.sh <big|small|disabled>
+# Usage: tests/run_ros_case.sh <big|small|strict|disabled>
 # Starts one rm_auto_aim_sim on an isolated ROS_DOMAIN_ID (default 93, override with
 # ROS_DOMAIN_ID=...), runs tests/ros_rune_check.py, stops the sim, exits with its status.
-# big      -> config/sim.yaml (rune ON, big, auto start, strict)        ~16 s
-# small    -> generated fixture (small, cw, auto_start=false, seed 7)    ~16 s
-# disabled -> generated fixture (rune_enabled=false)                     ~8 s
+# big      -> config/sim.yaml (rune ON, big, auto start, forgiving default) ~17 s
+# small    -> generated fixture (small, cw, auto_start=false, seed 7,
+#             forgiving default: duplicate/wrong hits ignored)             ~22 s
+# strict   -> generated fixture (small, cw, auto_start=false, seed 7,
+#             rune_wrong_hit_fails=true: wrong/duplicate hit fails)        ~16 s
+# disabled -> generated fixture (rune_enabled=false)                       ~8 s
 # Evidence JSON: ${EVIDENCE_DIR:-/tmp}/ros_evidence_<mode>.json
 set +u
 set -o pipefail
@@ -23,17 +26,17 @@ work="${EVIDENCE_DIR:-/tmp}"
 mkdir -p "$work"
 case "$mode" in
   big) duration=17 ;;
-  small)
-    duration=22
-    cfg="$work/ros_small.yaml"
-    /usr/bin/python3 - "$CONFIG" "$cfg" <<'PY'
+  small|strict)
+    if [ "$mode" = "small" ]; then duration=22; strict=false; else duration=16; strict=true; fi
+    cfg="$work/ros_${mode}.yaml"
+    /usr/bin/python3 - "$CONFIG" "$cfg" "$strict" <<'PY'
 import sys
 from pathlib import Path
 src, out = Path(sys.argv[1]).read_text(), Path(sys.argv[2])
 over = {"scene_path": '"%s/src/rm_auto_aim_sim/scenes/lab.xml"' % str(Path(sys.argv[1]).resolve().parents[3]),
         "camera_enabled": "false", "rune_mode": '"small"', "rune_direction": '"cw"',
         "rune_auto_start": "false", "rune_initial_angle": "0.0", "rune_seed": "7",
-        "rune_wrong_hit_fails": "true"}
+        "rune_wrong_hit_fails": sys.argv[3]}
 lines = []
 for line in src.splitlines():
     s = line.lstrip()

@@ -471,14 +471,14 @@ class RuneProbe {
             << " bloom=" << config_.camera_bloom
             << " lamp_intensity=" << config_.camera_lamp_intensity
             << " shadows=" << config_.camera_shadows << "\n";
-
     // Pixel-count assertions assume the production dark-sky camera look (sim.yaml): with
     // dark_sky=false the bright sky/floor itself is coloured, so only the material-map
     // and snapshot assertions are meaningful there (e.g. from test_config.yaml).
     const bool dark_look = config_.dark_sky;
     report_ << "Dark-sky pixel assertions: " << (dark_look ? "on" : "skipped (bright scene)") << "\n";
 
-    // Deterministic practice setup: no auto start, CCW, blue, small first.
+    // Deterministic practice setup: Rust-aligned feedback (forgiving wrong hits default,
+    // no dark gap, no hit flash, immediate next group). Small rune, CCW, blue.
     aim::RuneSettings base = target->Settings();
     base.center = {config_.rune_x, config_.rune_y, config_.rune_z};
     base.heading = config_.rune_heading;
@@ -489,24 +489,23 @@ class RuneProbe {
     base.light_whiteness = config_.rune_light_whiteness;
     base.activated_hold = config_.rune_activated_hold;
     base.failed_hold = config_.rune_failed_hold;
-    base.wrong_hit_fails = true;
+    base.wrong_hit_fails = false;  // Rust FUNNY default (forgiving)
     base.seed = config_.rune_seed;
     base.activation_count = 0;
     target->Configure(base, engine_.Data());
     AimAt(base.center);
     Step(40);
 
-    // ---- 1. Inactive: dark mechanism, R unpowered ----
+    // ---- 1. Inactive: dark mechanism (lifted materials), R unpowered, no glow ----
     Record("rune_inactive");
     {
       const auto snap = target->Snapshot(engine_.Data());
       Check(snap.state == aim::RuneState::kInactive && !snap.big && snap.color == 1 &&
-                snap.direction == 1,
+                snap.direction == 1 && !snap.blackout && snap.flash_arm == -1,
             "inactive: snapshot");
       VerifyDark("inactive");
       if (dark_look) Check(last_pixel_.glow <= 3, "inactive: image has coloured glow pixels");
     }
-    // Neutral-lit 3/4 view of the dark mechanism (the dark-sky camera sees no glow at all).
     report_ << "\n=== rune_wide_inactive (free camera) ===\n";
     {
       const double brightness = engine_.Brightness();
@@ -519,55 +518,84 @@ class RuneProbe {
       engine_.Environment().SetDarkSky(config_.dark_sky);
     }
 
-    // ---- 2. Small rune: highlight, immediate hit feedback, gap, next group, activation ----
+    // ---- 2. Small rune: immediate hit switch (no gap/flash), forgiving duplicate hit ----
     target->Trigger(engine_.Data());
     Step(10);
     Record("rune_small_highlight");
     {
       const auto snap = target->Snapshot(engine_.Data());
       Check(snap.state == aim::RuneState::kActivating && !snap.big && snap.progress == 0 &&
-                snap.targets[0] >= 0 && snap.targets[1] == -1,
+                snap.targets[0] >= 0 && snap.targets[1] == -1 && !snap.blackout &&
+                snap.flash_arm == -1,
             "small highlight: snapshot");
       VerifySmallActivating("small highlight");
       if (dark_look) Check(last_pixel_.blue > 30, "small highlight: blue glow pixels missing");
     }
-    // Hit 1 at 60 mm -> ring 7. Capture 1 ms into the 200 ms gap: the hit arm keeps its
-    // activated lights + flash while pending-target lights are dark (contract section 5).
+    // Hit 1 at 60 mm -> ring 7. The next un-hit arm is highlighted in the SAME instant:
+    // in one frame the hit arm shows outer ring + all arm lights while the next arm shows
+    // the pending pattern + arrows. No dark gap, no flash.
     auto small_event = HitHighlighted(0.060);
     Check(small_event.rune_hit && small_event.rune_ring == 7 &&
               small_event.rune_outcome == "accepted",
           "small hit 1: event");
-    Step(2);
-    Record("rune_small_hit_flash");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.blackout && snap.progress == 1 && snap.hits == 1 &&
-                snap.flash_arm == small_event.rune_index,
-            "small hit flash: snapshot");
-      VerifyBlackout("small hit flash");
-      const std::string ring = "rune_t" + std::to_string(small_event.rune_index) + "_target_activated";
-      Check(GeomRed(ring) > 0.5, "small hit flash: target_activated whiteness not boosted");
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout &&
+                snap.flash_arm == -1 && snap.progress == 1 && snap.hits == 1 &&
+                snap.targets[0] >= 0 && snap.targets[0] != small_event.rune_index,
+            "small hit immediate: next arm highlighted in same instant, no gap/flash");
+      VerifySmallActivating("small hit immediate");
+      const std::string hit_arm = "rune_t" + std::to_string(small_event.rune_index) + "_";
+      Check(GeomVisible(hit_arm + "target_activated") && GeomVisible(hit_arm + "legging_1") &&
+                GeomVisible(hit_arm + "legging_2") && GeomVisible(hit_arm + "legging_3"),
+            "small hit arm: outer ring + legging 1/2/3");
+      Check(!GeomVisible(hit_arm + "target_active") && !GeomVisible(hit_arm + "arrows"),
+            "small hit arm: pending pattern/arrows off");
+      const std::string next_arm = "rune_t" + std::to_string(snap.targets[0]) + "_";
+      Check(GeomVisible(next_arm + "target_active") && GeomVisible(next_arm + "arrows") &&
+                !GeomVisible(next_arm + "target_activated"),
+            "small next arm: pending pattern + arrows only");
     }
-    Step(450);  // 0.225 s: gap over, next arm highlighted, flash over
-    Record("rune_small_hit");
+    Record("rune_small_hit_immediate");
+    // Forgiving duplicate hit: a burst second shot on the already-hit arm is ignored
+    // (Rust FUNNY=true): no state/visual/timer change, only rejected stats + Last label.
     {
-      const auto snap = target->Snapshot(engine_.Data());
-      Check(!snap.blackout && snap.progress == 1 && snap.targets[0] >= 0 &&
-                snap.targets[0] != small_event.rune_index,
-            "small hit settled: snapshot");
-      VerifySmallActivating("small hit settled");
+      const auto before = target->Snapshot(engine_.Data());
+      const std::string visuals_before = Visuals();
+      auto duplicate = HitArm(small_event.rune_index, 0.050);
+      Check(!duplicate.rune_hit && duplicate.rune_outcome == "wrong_blade" &&
+                duplicate.rune_ring == 0,
+            "forgiving duplicate hit: event wrong_blade");
+      const auto after = target->Snapshot(engine_.Data());
+      Check(after.state == aim::RuneState::kActivating && after.progress == before.progress &&
+                after.hits == before.hits && after.targets == before.targets &&
+                after.arm_hits == before.arm_hits &&
+                after.rejected_hits == before.rejected_hits + 1 &&
+                after.contacts == before.contacts + 1 && after.last_outcome == "wrong_blade",
+            "forgiving duplicate hit: state/targets unchanged, rejected+1, last=wrong_blade");
+      Check(Visuals() == visuals_before, "forgiving duplicate hit: visuals unchanged");
+      Record("rune_small_duplicate_forgiven");
+      Check(Visuals() == visuals_before, "forgiving duplicate hit: visuals still unchanged");
     }
+    // Remaining 4 small groups: every accepted hit highlights the next arm immediately.
     while (target->Snapshot(engine_.Data()).state == aim::RuneState::kActivating) {
       const auto snap = target->Snapshot(engine_.Data());
-      Require(!snap.blackout && snap.targets[0] >= 0, "small run: expected pending arm");
+      Require(snap.targets[0] >= 0 && snap.targets[1] == -1, "small run: expected pending arm");
       auto event = HitHighlighted(0.030);
       Check(event.rune_hit && event.rune_ring == 9, "small run: 30 mm -> ring 9");
-      if (target->Snapshot(engine_.Data()).state == aim::RuneState::kActivating) Step(450);
+      if (target->Snapshot(engine_.Data()).state == aim::RuneState::kActivating) {
+        const auto next = target->Snapshot(engine_.Data());
+        Check(next.targets[0] >= 0 && next.targets[0] != event.rune_index &&
+                  next.progress == snap.progress + 1 && next.hits == snap.hits + 1 &&
+                  !next.blackout && next.flash_arm == -1,
+              "small run: next un-hit arm highlighted immediately after hit");
+      }
     }
     Record("rune_small_activated");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kActivated && snap.progress == 5 && snap.hits == 5,
+      Check(snap.state == aim::RuneState::kActivated && snap.progress == 5 && snap.hits == 5 &&
+                snap.rings.size() == 5,
             "small activated: snapshot");
       Check(Near(snap.gain_duration, 45.0) && snap.attack_percent == 0 &&
                 snap.defense_percent == 25 && snap.cooling_multiplier == 0 &&
@@ -578,7 +606,7 @@ class RuneProbe {
       VerifyActivated("small activated");
     }
 
-    // ---- 3. Big rune: two targets, progress lights, secondary window, 10-hit activation ----
+    // ---- 3. Big rune: Rust feedback, 2027 five-group/10-hit structure ----
     base.big = true;
     target->Configure(base, engine_.Data());
     target->Trigger(engine_.Data());
@@ -587,129 +615,122 @@ class RuneProbe {
     {
       const auto snap = target->Snapshot(engine_.Data());
       Check(snap.state == aim::RuneState::kActivating && snap.big && snap.progress == 0 &&
-                snap.display_progress == 0,
+                snap.display_progress == 0 && !snap.blackout && snap.flash_arm == -1,
             "big group1: snapshot");
       VerifyBigActivating("big group1");
     }
-    // Group 1 first hit at 20 mm -> ring 9; 1 s secondary window with a 0.15 s hit flash.
+    // Group 1 first hit at 20 mm -> ring 9. Rust mapping: hit arm shows legging_1 ONLY
+    // (target disc dark, no outer ring, no flash); remaining target keeps pattern+arrows;
+    // 1 s secondary window; display progress stays 0/5.
     auto big_first = HitHighlighted(0.020);
     Check(big_first.rune_hit && big_first.rune_ring == 9 && big_first.rune_outcome == "accepted",
           "big g1 first hit: event");
-    Step(2);
-    Record("rune_big_secondary");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.secondary_remaining > 0.99 && snap.progress == 1 && snap.hits == 1 &&
-                snap.display_progress == 0 && snap.flash_arm == big_first.rune_index,
-            "big secondary: snapshot / flash arm");
-      VerifyBigActivating("big secondary");
-      const std::string ring = "rune_t" + std::to_string(big_first.rune_index) + "_target_activated";
-      Check(GeomVisible(ring) && GeomRed(ring) > 0.5,
-            "big secondary: flash shows boosted target_activated on hit arm");
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout &&
+                snap.flash_arm == -1 && snap.secondary_remaining > 0.99 &&
+                snap.progress == 1 && snap.hits == 1 && snap.display_progress == 0,
+            "big first hit: secondary window, display lags at 0/5, no gap/flash");
+      VerifyBigActivating("big first hit");
+      const std::string hit_arm = "rune_t" + std::to_string(big_first.rune_index) + "_";
+      Check(GeomVisible(hit_arm + "legging_1"), "big hit arm: V frame (legging_1) on");
+      Check(!GeomVisible(hit_arm + "target_activated") &&
+                !GeomVisible(hit_arm + "target_active") && !GeomVisible(hit_arm + "arrows") &&
+                !GeomVisible(hit_arm + "legging_2") && !GeomVisible(hit_arm + "legging_3"),
+            "big hit arm: target dark, no outer ring, only legging_1");
+      Check(GeomRed(hit_arm + "legging_1") < 0.2, "big hit arm: no whiteness flash boost");
     }
-    Step(400);  // +0.2 s: flash over, secondary window still open (~0.8 s)
-    Record("rune_big_secondary_settled");
+    Record("rune_big_first_hit");
+    Step(400);  // +0.2 s: still the 1 s window; nothing flashes
+    Record("rune_big_secondary_no_flash");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.flash_arm == -1 && snap.secondary_remaining > 0.75 &&
-                snap.secondary_remaining < 0.85 &&
-                snap.state == aim::RuneState::kActivating,
-            "big secondary settled: snapshot");
-      VerifyBigActivating("big secondary settled");
-      const std::string leg = "rune_t" + std::to_string(big_first.rune_index) + "_legging_1";
-      Check(GeomVisible(leg) && GeomRed(leg) < 0.2,
-            "big secondary settled: leg1 at base whiteness");
+      Check(snap.secondary_remaining > 0.75 && snap.secondary_remaining < 0.85 &&
+                snap.flash_arm == -1 && snap.state == aim::RuneState::kActivating,
+            "big secondary (0.2 s later): still open, no flash");
+      VerifyBigActivating("big secondary no flash");
     }
+    // Group 1 second hit at 85 mm -> ring 5. Next group is highlighted in the SAME instant
+    // (no dark gap); progress lights advance to 1/5; both hit arms show legging_1 + 1/5 bar.
     auto big_second = HitHighlighted(0.085);
     Check(big_second.rune_hit && big_second.rune_ring == 5 &&
               big_second.rune_outcome == "accepted",
           "big g1 second hit: event");
-    Step(20);  // 10 ms into the 200 ms gap: fresh hit still flashes, pending lights dark
-    Record("rune_big_blackout");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.blackout && snap.state == aim::RuneState::kActivating && snap.progress == 1 &&
-                snap.hits == 2 && snap.display_progress == 1 &&
-                snap.flash_arm == big_second.rune_index,
-            "big blackout: snapshot");
-      VerifyBlackout("big blackout");
+      Check(snap.state == aim::RuneState::kActivating && !snap.blackout &&
+                snap.flash_arm == -1 && snap.progress == 1 && snap.hits == 2 &&
+                snap.display_progress == 1 && snap.secondary_remaining == 0.0 &&
+                snap.targets[0] >= 0 && snap.targets[1] >= 0 &&
+                snap.targets[0] != snap.targets[1],
+            "big second hit: next group highlighted immediately, no gap, 1/5");
+      VerifyBigActivating("big group2 immediate");
     }
-    Step(430);  // past the gap -> group 2 at 1/5
-    Record("rune_big_group2");
-    {
-      const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 1 &&
-                snap.display_progress == 1,
-            "big group2: snapshot");
-      VerifyBigActivating("big group2");
-    }
+    Record("rune_big_group2_immediate");
+    // Group 2 first hit at 45 mm -> ring 8; display stays 1/5 during the 1 s window.
     auto g2_first = HitHighlighted(0.045);
     Check(g2_first.rune_hit && g2_first.rune_ring == 8 && g2_first.rune_outcome == "accepted",
           "big g2 first hit: event");
-    Step(2);
-    Record("rune_big_group2_secondary");
     {
       const auto snap = target->Snapshot(engine_.Data());
       Check(snap.progress == 2 && snap.hits == 3 && snap.display_progress == 1 &&
-                snap.secondary_remaining > 0.99 &&
-                snap.flash_arm == g2_first.rune_index,
-            "big group2 secondary: snapshot");
+                snap.secondary_remaining > 0.99 && snap.state == aim::RuneState::kActivating,
+            "big group2 secondary: progress 2, display stays 1");
       VerifyBigActivating("big group2 secondary");
     }
+    Record("rune_big_group2_secondary");
     auto g2_second = HitHighlighted(0.0);
     Check(g2_second.rune_hit && g2_second.rune_ring == 10, "big g2 second hit: event");
-    Step(430);
-    Record("rune_big_group3");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 2 &&
-                snap.display_progress == 2,
-            "big group3: snapshot");
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 2 &&
+                snap.display_progress == 2 && snap.targets[0] >= 0 && snap.targets[1] >= 0,
+            "big g2 second hit: group3 immediate");
       VerifyBigActivating("big group3");
     }
+    Record("rune_big_group3");
     auto g3_first = HitHighlighted(0.0);
     Check(g3_first.rune_hit && g3_first.rune_ring == 10, "big g3 first hit: event");
     auto g3_second = HitHighlighted(0.105);
     Check(g3_second.rune_hit && g3_second.rune_ring == 4,
           "big g3 second hit: 105 mm -> ring 4");
-    Step(430);
-    Record("rune_big_group4");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 3 &&
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 3 &&
                 snap.display_progress == 3,
-            "big group4: snapshot");
+            "big g3 second hit: group4 immediate");
       VerifyBigActivating("big group4");
     }
+    Record("rune_big_group4");
     auto g4_first = HitHighlighted(0.0);
     Check(g4_first.rune_hit && g4_first.rune_ring == 10, "big g4 first hit: event");
     auto g4_second = HitHighlighted(0.0);
     Check(g4_second.rune_hit && g4_second.rune_ring == 10, "big g4 second hit: event");
-    Step(430);
-    Record("rune_big_group5");
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kActivating && !snap.blackout && snap.progress == 4 &&
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 4 &&
                 snap.display_progress == 4,
-            "big group5: snapshot");
+            "big g4 second hit: group5 immediate");
       VerifyBigActivating("big group5");
     }
+    Record("rune_big_group5");
+    // Group 5 first hit: progress 5 but still activating, display stays 4/5, 1 s window for
+    // the 10th hit; progress_4 stays dark while 4/5 is shown.
     auto g5_first = HitHighlighted(0.0);
     Check(g5_first.rune_hit && g5_first.rune_outcome == "accepted", "big g5 first hit: event");
-    Step(2);
-    Record("rune_big_group5_secondary");
     {
       const auto snap = target->Snapshot(engine_.Data());
+      const bool one_target = (snap.targets[0] >= 0) != (snap.targets[1] >= 0);
       Check(snap.state == aim::RuneState::kActivating && snap.progress == 5 &&
                 snap.display_progress == 4 && snap.hits == 9 &&
-                snap.secondary_remaining > 0.99 &&
-                snap.flash_arm == g5_first.rune_index,
-            "big group5 secondary: snapshot (still 4/5, 1 s window open)");
+                snap.secondary_remaining > 0.99 && one_target,
+            "big group5 secondary: still 4/5, 1 s window open, 9 hits");
       VerifyBigActivating("big group5 secondary");
       for (int arm = 0; arm < 5; ++arm)
         Check(!GeomVisible("rune_t" + std::to_string(arm) + "_progress_4"),
               "big group5 secondary: progress_4 must stay dark at 4/5");
     }
+    Record("rune_big_group5_secondary");
     auto g5_second = HitHighlighted(0.0);
     Check(g5_second.rune_hit && g5_second.rune_ring == 10 &&
               g5_second.rune_outcome == "activated",
@@ -718,12 +739,10 @@ class RuneProbe {
     {
       const auto snap = target->Snapshot(engine_.Data());
       Check(snap.state == aim::RuneState::kActivated && snap.progress == 5 && snap.hits == 10 &&
-                snap.rings.size() == 10,
+                snap.rings.size() == 10 && !snap.blackout && snap.flash_arm == -1,
             "big activated: snapshot");
       const std::vector<int> expected_rings = {9, 5, 8, 10, 10, 4, 10, 10, 10, 10};
       Check(snap.rings == expected_rings, "big activated: ring sequence");
-      // Average 86/10 = 8.6 -> table 5-22 row (8,9]: attack 200, defense 25, cooling 3x;
-      // 10 hits -> 60 s (table 5-23); 750 experience.
       Check(Near(snap.average_ring, 8.6, 1e-9), "big activated: average ring");
       Check(Near(snap.gain_duration, 60.0) && snap.attack_percent == 200 &&
                 snap.defense_percent == 25 && snap.cooling_multiplier == 3 &&
@@ -733,7 +752,6 @@ class RuneProbe {
             "big activated: cumulative counts");
       VerifyActivated("big activated");
     }
-    // Wide 3/4 view of the activated state (all five arms fully lit, pedestal grounded).
     report_ << "\n=== rune_wide_activated (free camera) ===\n";
     {
       const double brightness = engine_.Brightness();
@@ -746,29 +764,108 @@ class RuneProbe {
       engine_.Environment().SetDarkSky(config_.dark_sky);
     }
 
-    // ---- 4. Failure: wrong arm -> Failed dark state (R unpowered, gain cleared) ----
+    // ---- 4. Forgiving wrong/duplicate hits (default): ignored, run continues ----
+    // Second big run (cumulative count 1 -> detection radius 0.105 m).
     target->Trigger(engine_.Data());
     Step(10);
     {
       const auto snap = target->Snapshot(engine_.Data());
       Check(Near(snap.detection_radius, 0.105, 1e-9) && snap.activation_count == 1,
-            "second big run: shrunk detection radius 105 mm after first activation");
+            "second big run: detection radius 105 mm");
     }
-    auto wrong = HitUnlit(0.020);
-    Check(!wrong.rune_hit && wrong.rune_outcome == "wrong_blade" && wrong.rune_ring == 0,
-          "wrong arm: event");
-    Step(5);
-    Record("rune_failed");
+    auto forgive_first = HitHighlighted(0.020);
+    Check(forgive_first.rune_hit, "forgiving run: g1 first hit");
+    {
+      const auto before = target->Snapshot(engine_.Data());
+      const std::string visuals_before = Visuals();
+      auto duplicate = HitArm(forgive_first.rune_index, 0.030);
+      Check(!duplicate.rune_hit && duplicate.rune_outcome == "wrong_blade",
+            "forgiving big duplicate (already-hit arm in 1 s window): wrong_blade");
+      const auto after = target->Snapshot(engine_.Data());
+      Check(after.state == aim::RuneState::kActivating && after.secondary_remaining > 0.9 &&
+                after.targets == before.targets && after.hits == before.hits &&
+                after.progress == before.progress &&
+                after.rejected_hits == before.rejected_hits + 1 &&
+                after.last_outcome == "wrong_blade",
+            "forgiving big duplicate: ignored, secondary window/state/targets unchanged");
+      Check(Visuals() == visuals_before, "forgiving big duplicate: visuals unchanged");
+      Record("rune_big_duplicate_forgiven");
+    }
+    auto forgive_second = HitHighlighted(0.030);
+    Check(forgive_second.rune_hit, "forgiving run: g1 second hit still accepted");
     {
       const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 1 &&
+                snap.hits == 2 && snap.targets[0] >= 0 && snap.targets[1] >= 0,
+            "forgiving run: next group immediate after duplicate");
+    }
+    {
+      const auto before = target->Snapshot(engine_.Data());
+      const std::string visuals_before = Visuals();
+      auto wrong = HitUnlit(0.020);
+      Check(!wrong.rune_hit && wrong.rune_outcome == "wrong_blade",
+            "forgiving wrong arm: wrong_blade event");
+      const auto after = target->Snapshot(engine_.Data());
+      Check(after.state == aim::RuneState::kActivating &&
+                after.targets == before.targets && after.progress == before.progress &&
+                after.hits == before.hits &&
+                after.rejected_hits == before.rejected_hits + 1 &&
+                after.last_outcome == "wrong_blade",
+            "forgiving wrong arm: ignored, state/targets unchanged");
+      Check(Visuals() == visuals_before, "forgiving wrong arm: visuals unchanged");
+      Record("rune_big_wrong_forgiven");
+    }
+    {
+      // The activation still completes normally after the ignored wrong hit.
+      auto a = HitHighlighted(0.0);
+      Check(a.rune_hit, "forgiving run: hit after wrong arm accepted");
+      auto b = HitHighlighted(0.0);
+      Check(b.rune_hit, "forgiving run: second hit after wrong arm accepted");
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 2 && snap.hits == 4 &&
+                snap.targets[0] >= 0 && snap.targets[1] >= 0,
+            "forgiving run: continues to group 3 after ignored wrong hit");
+    }
+
+    // ---- 5. Strict rules (rune_wrong_hit_fails=true): 2027 literal failure ----
+    base.wrong_hit_fails = true;
+    target->Configure(base, engine_.Data());
+    target->Trigger(engine_.Data());
+    Step(10);
+    {
+      auto wrong = HitUnlit(0.020);
+      Check(!wrong.rune_hit && wrong.rune_outcome == "wrong_blade",
+            "strict wrong arm: wrong_blade event");
+      const auto snap = target->Snapshot(engine_.Data());
       Check(snap.state == aim::RuneState::kFailed && snap.last_outcome == "wrong_blade" &&
-                snap.progress == 0 && snap.hits == 0,
-            "failed: snapshot");
-      Check(snap.gain_duration == 0.0 && snap.attack_percent == 0 && snap.defense_percent == 0 &&
-                snap.cooling_multiplier == 0 && snap.experience == 0,
-            "failed: gain cleared");
-      VerifyDark("failed");
-      if (dark_look) Check(last_pixel_.glow <= 3, "failed: image has coloured glow pixels");
+                snap.progress == 0 && snap.hits == 0 && snap.rings.empty() &&
+                snap.gain_duration == 0.0,
+            "strict wrong arm -> failed(wrong_blade), progress/hits/gain cleared");
+      VerifyDark("strict failed");
+    }
+    Record("rune_strict_failed");
+    if (dark_look) Check(last_pixel_.glow <= 3, "strict failed: image has coloured glow pixels");
+    Step(3100);  // 1.55 s > failed_hold (1.5 s from sim.yaml)
+    {
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kInactive && snap.last_outcome == "wrong_blade" &&
+                snap.gain_duration == 0.0 && snap.activation_count == 1,
+            "strict failed -> inactive: snapshot");
+      VerifyDark("inactive after strict failed");
+    }
+    target->Trigger(engine_.Data());
+    Step(10);
+    {
+      // Strict duplicate hit: the already-hit arm of a big group fails under strict rules.
+      auto first = HitHighlighted(0.020);
+      Check(first.rune_hit, "strict duplicate setup: first hit accepted");
+      auto duplicate = HitArm(first.rune_index, 0.020);
+      Check(!duplicate.rune_hit && duplicate.rune_outcome == "wrong_blade",
+            "strict duplicate hit: wrong_blade event");
+      const auto snap = target->Snapshot(engine_.Data());
+      Check(snap.state == aim::RuneState::kFailed && snap.last_outcome == "wrong_blade" &&
+                snap.hits == 0 && snap.progress == 0,
+            "strict duplicate hit -> failed(wrong_blade)");
     }
     report_ << "\n=== rune_wide_failed (free camera) ===\n";
     {
@@ -781,16 +878,9 @@ class RuneProbe {
       engine_.Environment().SetAlbedo(config_.environment_albedo);
       engine_.Environment().SetDarkSky(config_.dark_sky);
     }
-    Step(3100);  // 1.55 s > failed_hold (1.5 s from sim.yaml)
-    {
-      const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kInactive && snap.last_outcome == "wrong_blade" &&
-                snap.gain_duration == 0.0 && snap.activation_count == 1,
-            "failed -> inactive: snapshot");
-      VerifyDark("inactive after failed");
-    }
 
-    // ---- 5. Red colour and runtime disable / enable ----
+    // ---- 6. Red colour, runtime disable/enable, wide 3D view ----
+    base.wrong_hit_fails = false;
     base.color = 0;
     target->Configure(base, engine_.Data());
     target->Trigger(engine_.Data());
@@ -802,7 +892,7 @@ class RuneProbe {
       VerifyBigActivating("red group1");
       if (dark_look)
         Check(last_pixel_.red > last_pixel_.blue && last_pixel_.red > 30,
-            "red run: image is red-dominant");
+              "red run: image is red-dominant");
     }
     const auto active_before = target->Snapshot(engine_.Data());
     target->SetEnabled(false, engine_.Data());
@@ -833,8 +923,6 @@ class RuneProbe {
       VerifyBigActivating("re-enabled");
       if (dark_look) Check(last_pixel_.red > 30, "re-enabled: red glow restored");
     }
-
-    // ---- 6. Wide 3D view: big group 2 (two pending targets + 1/5 progress), blue ----
     base.color = 1;
     target->Configure(base, engine_.Data());
     target->Trigger(engine_.Data());
@@ -843,12 +931,11 @@ class RuneProbe {
     Check(wide_first.rune_hit, "wide setup: g1 first hit");
     auto wide_second = HitHighlighted(0.085);
     Check(wide_second.rune_hit, "wide setup: g1 second hit");
-    Step(430);
     {
       const auto snap = target->Snapshot(engine_.Data());
-      Check(snap.state == aim::RuneState::kActivating && !snap.blackout &&
-                snap.display_progress == 1,
-            "wide setup: group 2 at 1/5");
+      Check(snap.state == aim::RuneState::kActivating && snap.progress == 1 &&
+                snap.display_progress == 1 && snap.targets[0] >= 0 && snap.targets[1] >= 0,
+            "wide setup: group 2 at 1/5 immediately");
       VerifyBigActivating("wide group2");
     }
     report_ << "\n=== rune_wide_3d (free camera) ===\n";
@@ -1179,10 +1266,12 @@ class RuneProbe {
           where + ": R powered");
   }
 
+  // Rust feedback while activating, small rune: highlighted arm = pending pattern + arrows;
+  // every hit arm = target_activated + legging_1/2/3; no blackout and no flash.
   void VerifySmallActivating(const std::string& where) {
     const auto snap = rune()->Snapshot(engine_.Data());
     Check(snap.state == aim::RuneState::kActivating && !snap.big && !snap.blackout &&
-              snap.progress == static_cast<int>(snap.rings.size()) &&
+              snap.flash_arm == -1 && snap.progress == static_cast<int>(snap.rings.size()) &&
               snap.targets[0] >= 0 && snap.targets[1] == -1,
           where + ": small activating snapshot");
     if (snap.hits > 0) {
@@ -1196,6 +1285,7 @@ class RuneProbe {
     for (int arm = 0; arm < 5; ++arm) {
       const bool highlighted = snap.targets[0] == arm;
       const bool hit = snap.arm_hits[arm] > 0;
+      Check(!(highlighted && hit), where + ": small rune must not re-highlight a hit arm");
       ArmExpect expect;
       expect.active = highlighted;
       expect.arrows = highlighted;
@@ -1206,16 +1296,18 @@ class RuneProbe {
     }
   }
 
+  // Rust feedback while activating, big rune: highlighted arm = pending pattern + arrows;
+  // hit arms = legging_1 only + progress bars (no outer ring, no flash, no gap). During
+  // the 1 s secondary window exactly one target remains highlighted and the display keeps
+  // progress-1; otherwise two targets are highlighted and display == progress.
   void VerifyBigActivating(const std::string& where) {
     const auto snap = rune()->Snapshot(engine_.Data());
-    // Snapshot has no "secondary" flag: the 1 s second-target window is the only state
-    // with a running secondary timer (and exactly one pending target).
     const bool secondary = snap.secondary_remaining > 0.0;
-    const int target_count =
-        (snap.targets[0] >= 0 ? 1 : 0) + (snap.targets[1] >= 0 ? 1 : 0);
+    const int target_count = (snap.targets[0] >= 0 ? 1 : 0) + (snap.targets[1] >= 0 ? 1 : 0);
     const int expected_count = secondary ? 1 : 2;
-    Check(snap.state == aim::RuneState::kActivating && snap.big && !snap.blackout,
-          where + ": big activating snapshot");
+    Check(snap.state == aim::RuneState::kActivating && snap.big && !snap.blackout &&
+              snap.flash_arm == -1,
+          where + ": big activating snapshot (no blackout, no flash)");
     Check(target_count == expected_count, where + ": highlighted target count");
     if (expected_count == 2)
       Check(snap.targets[0] != snap.targets[1], where + ": two distinct targets");
@@ -1230,44 +1322,15 @@ class RuneProbe {
     Check(snap.display_progress == expected_display, where + ": display_progress formula");
     Check(GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
           where + ": R powered");
-    if (snap.flash_arm >= 0)
-      Check(snap.arm_hits[snap.flash_arm] > 0 && snap.targets[0] != snap.flash_arm &&
-                snap.targets[1] != snap.flash_arm,
-            where + ": flash arm is a non-highlighted hit arm");
     for (int arm = 0; arm < 5; ++arm) {
       const bool highlighted = snap.targets[0] == arm || snap.targets[1] == arm;
       const bool hit = snap.arm_hits[arm] > 0;
       ArmExpect expect;
       expect.active = highlighted;
       expect.arrows = highlighted;
-      // Big rune: a hit arm only shows the brief target_activated flash; a previously
-      // hit arm that is highlighted again shows the pending pattern + arrows only.
-      expect.activated = snap.flash_arm == arm;
+      expect.activated = false;  // big hit arms never show the outer ring in Rust mapping
       expect.leg1 = hit && !highlighted;
       expect.progress = highlighted ? 0 : snap.display_progress;
-      ExpectArm(arm, expect, where);
-    }
-  }
-
-  void VerifyBlackout(const std::string& where) {
-    const auto snap = rune()->Snapshot(engine_.Data());
-    Check(snap.state == aim::RuneState::kActivating && snap.blackout &&
-              snap.targets[0] == -1 && snap.targets[1] == -1,
-          where + ": blackout snapshot (no pending targets)");
-    Check(GeomVisible("rune_r_powered") && !GeomVisible("rune_r_unpowered"),
-          where + ": R stays powered during blackout");
-    for (int arm = 0; arm < 5; ++arm) {
-      const bool hit = snap.arm_hits[arm] > 0;
-      const bool flash = snap.flash_arm == arm;
-      ArmExpect expect;
-      expect.leg1 = hit;
-      if (snap.big) {
-        expect.activated = flash;  // big: dark target, leg1 stays, flash only 0.15 s
-      } else {
-        expect.activated = hit;  // small: hit arm keeps its activated lights + flash
-        expect.leg2 = expect.leg3 = hit;
-      }
-      expect.progress = 0;
       ExpectArm(arm, expect, where);
     }
   }

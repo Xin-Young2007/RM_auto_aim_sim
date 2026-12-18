@@ -6,16 +6,21 @@ Modes (run alongside one rm_auto_aim_sim process started with the matching YAML)
             (inactive -> activating -> failed target_timeout -> inactive -> activating),
             big rotation formula a*sin(omega*t)+b, /sim/rune_trigger restart, 20 s global
             timeout (global_timeout), /sim/statistics, /camera/image_raw snapshot.
-  small     small fixture (rune_mode small, auto_start false): real projectiles hit the
-            highlighted arms via /gimbal/* commands -> /sim/rune_hit + /sim/projectile_hit
-            + /sim/statistics, 5-hit activation, then a deliberate wrong-arm shot.
+  small     small fixture (small, auto_start false, Rust FUNNY forgiving default):
+            real projectiles hit the highlighted arms -> /sim/rune_hit + /sim/projectile_hit
+            + /sim/statistics, 5-hit activation; an extra shot on the just-hit arm
+            (duplicate) and a deliberate wrong-arm shot are IGNORED (state/targets
+            unchanged, rejected+1, last_outcome=wrong_blade), then the run still completes.
+  strict    small fixture with rune_wrong_hit_fails=true (2027 Strict rules): wrong-arm
+            shot -> failed(wrong_blade); duplicate shot on the just-hit arm -> failed.
   disabled  rune_enabled=false at startup: latched false, inactive, trigger ignored,
             counters zero, armor still enabled.
 
 Writes <evidence-dir>/ros_evidence_<mode>.json and prints PASS/FAIL lines. Start the sim on
 an isolated ROS_DOMAIN_ID (see run_ros_case.sh) so other simulators cannot mix topics.
 Note: the 20 s global timeout is a safety net that real-time 2000 Hz play cannot reach
-before the 2.5 s primary timeout (max perfect run is 18.3 s); it is covered in
+before the 2.5 s primary timeout (max perfect 10-hit run is 17.5 s after the Rust-aligned
+no-blackout change); it is covered in
 rune_mechanics via a single 20.5 s step. This script checks the observable auto cycle.
 """
 import argparse
@@ -383,7 +388,7 @@ def run_big(node, evidence):
                 "received /image_raw (sensor_msgs/Image)")
     ok &= check(node.save_image(image_path), "saved real /image_raw frame", image_path)
     # Real-time auto cycle: with no hits the 2.5 s primary window fires before the 20 s
-    # global window (max perfect run is 18.3 s), so target_timeout is the observable
+    # global window (max perfect 10-hit run is 17.5 s without blackouts), so target_timeout is the observable
     # outcome; global_timeout is covered by rune_mechanics (single 20.5 s step).
     timeout = node.wait_state(lambda s: s.get("state") == "failed" and
                               s.get("last_outcome") == "target_timeout", 3.0)
@@ -438,12 +443,45 @@ def fire_once(node, state, arm, evidence, label, wait=0.42):
     return events
 
 
+def fire_expected_hit(node, state, arm, evidence, label, tries=3, wait=0.45):
+    """Fire at `arm` until at least one rune_hit event arrives (returns all events)."""
+    for attempt in range(tries):
+        current = node.latest_state() or state
+        events = fire_once(node, current, arm, evidence, f"{label}-{attempt}", wait=wait)
+        if events:
+            return events
+        time.sleep(0.05)
+    return []
+
+
+def check_ignored_wrong(node, before, events, label):
+    """Forgiving (Rust FUNNY) wrong/duplicate hit: event rejected, state untouched."""
+    wrong = [e for e in events if e.get("outcome") == "wrong_blade"]
+    ok = check(bool(wrong) and wrong[0].get("rune_hit") is False and wrong[0].get("ring") == 0,
+               f"{label}: /sim/rune_hit outcome=wrong_blade, rune_hit=false, ring=0",
+               str([(e.get("outcome"), e.get("rune_hit"), e.get("ring")) for e in events]))
+    time.sleep(0.04)
+    after = node.latest_state()
+    ok &= check(after is not None and after.get("state") == "activating" and
+                after.get("targets") == before.get("targets") and
+                after.get("hits") == before.get("hits") and
+                after.get("progress") == before.get("progress") and
+                after.get("arm_hits") == before.get("arm_hits") and
+                after.get("last_outcome") == "wrong_blade",
+                f"{label}: ignored (still activating; targets/hits/progress unchanged; "
+                f"last_outcome=wrong_blade)",
+                f"state={after.get('state') if after else None} targets={after.get('targets') if after else None}")
+    return ok
+
+
 def run_small_hits(node, evidence):
+    """Forgiving default: 5-hit small activation; duplicate and wrong-arm hits ignored."""
     ok = True
     ok &= check(node.wait_until(lambda: "/sim/rune_enabled" in node.enabled, 6.0),
                 "latched /sim/rune_enabled received")
     state = node.wait_state(lambda s: s.get("state") == "inactive", 5.0)
-    ok &= check(state is not None and state.get("mode") == "small",
+    ok &= check(state is not None and state.get("mode") == "small" and
+                state.get("last_outcome", "") in ("", None),
                 "small fixture starts inactive", f"mode={state.get('mode') if state else None}")
     if state is None:
         return False
@@ -455,7 +493,10 @@ def run_small_hits(node, evidence):
         return False
     accepted = 0
     attempts = 0
-    while attempts < 24:
+    duplicate_done = False
+    wrong_done = False
+    first_hit_arm = -1
+    while attempts < 28:
         state = node.latest_state()
         if state is None:
             break
@@ -463,33 +504,47 @@ def run_small_hits(node, evidence):
             break
         if state.get("state") != "activating":
             break
-        if state.get("blackout"):
-            time.sleep(0.03)
-            continue
         arm = state["targets"][0] if state["targets"][0] >= 0 else state["targets"][1]
         if arm < 0:
             time.sleep(0.03)
             continue
+        if accepted == 1 and not duplicate_done:
+            # Extra shot on the just-hit arm (manual burst / duplicate hit). The arm is no
+            # longer highlighted (the next un-hit arm is), so this is a non-target hit.
+            duplicate_done = True
+            events = fire_expected_hit(node, state, first_hit_arm, evidence,
+                                       "small-duplicate-hit-on-hit-arm")
+            ok &= check_ignored_wrong(node, state, events, "forgiving duplicate hit")
+            continue
+        if accepted == 2 and not wrong_done:
+            wrong_done = True
+            bad_arm = next(i for i in range(5) if i not in state["targets"])
+            events = fire_expected_hit(node, state, bad_arm, evidence, "small-wrong-arm-forgiven")
+            ok &= check_ignored_wrong(node, state, events, "forgiving wrong arm")
+            continue
         attempts += 1
-        before = state.get("hits", 0)
+        before_hits = state.get("hits", 0)
         events = fire_once(node, state, arm, evidence, f"small-accept-{attempts}")
         time.sleep(0.03)
         after = node.latest_state()
-        if after and after.get("hits", 0) > before:
+        if after and after.get("hits", 0) > before_hits:
             accepted += 1
+            if first_hit_arm < 0:
+                hit_events = [e for e in events if e.get("rune_hit") is True]
+                if hit_events:
+                    first_hit_arm = hit_events[0].get("arm", -1)
             ok &= check(any(e.get("rune_hit") is True and e.get("outcome") in ("accepted", "activated")
                             for e in events),
                         f"accepted hit {accepted}: /sim/rune_hit rune_hit=true",
                         str([(e.get("outcome"), e.get("ring"), e.get("radial_mm")) for e in events]))
         else:
-            # A wrong-arm contact (should not happen when aiming at the highlighted arm) fails strict.
             if after and after.get("state") == "failed":
                 break
             time.sleep(0.05)
     final = node.latest_state()
     evidence["final_state"] = final
     ok &= check(final is not None and final.get("state") == "activated",
-                "small run reaches activated (5 accepted hits)",
+                "small run reaches activated (5 accepted hits; wrong/duplicate ignored)",
                 f"state={final.get('state') if final else None} hits={final.get('hits') if final else None} accepted={accepted}")
     if final and final.get("state") == "activated":
         gain = final.get("gain", {})
@@ -505,8 +560,13 @@ def run_small_hits(node, evidence):
                     f"count={final.get('activation_count')} total={final.get('total_activations')}")
     all_hits = node.hits_since(0)
     accepted_events = [e for e in all_hits if e.get("rune_hit") is True]
-    ok &= check(len(accepted_events) >= 1, "at least one accepted /sim/rune_hit event",
+    ok &= check(len(accepted_events) == 5, "exactly 5 accepted /sim/rune_hit events",
                 f"n={len(accepted_events)}")
+    rejected_events = [e for e in all_hits if e.get("outcome") == "wrong_blade"]
+    ok &= check(len(rejected_events) == 2 and
+                all(e.get("rune_hit") is False and e.get("ring") == 0 for e in rejected_events),
+                "2 rejected wrong_blade events (duplicate + wrong arm), rune_hit=false, ring=0",
+                f"n={len(rejected_events)}")
     if accepted_events:
         e = accepted_events[0]
         keys = {"shot_id", "sim_time", "arm", "rune_hit", "ring", "radial_mm", "outcome",
@@ -525,7 +585,6 @@ def run_small_hits(node, evidence):
                     isinstance(e.get("velocity"), list) and len(e["velocity"]) == 3,
                     "event position/velocity are 3-arrays")
         ok &= check(isinstance(e.get("arm"), int) and 0 <= e["arm"] <= 4, "event arm 0..4")
-    # /sim/projectile_hit must carry the same event with rune_* fields appended.
     proj_rune = [p for p in node.proj_since(0) if p.get("target_type") == "rune"]
     evidence["proj_rune_count"] = len(proj_rune)
     ok &= check(len(proj_rune) == len(all_hits), "/sim/projectile_hit rune count == /sim/rune_hit",
@@ -537,60 +596,91 @@ def run_small_hits(node, evidence):
                                          "rune_hit", "rune_ring", "rune_radial_mm",
                                          "rune_outcome")),
                     "/sim/projectile_hit rune event has old + rune keys")
-        ok &= check(p.get("armor_hit") is False and p.get("armor_index") == -1 and
-                    p.get("rune_index") == p.get("rune_index"),
+        ok &= check(p.get("armor_hit") is False and p.get("armor_index") == -1,
                     "rune event armor_hit=false armor_index=-1")
         paired = [e for e in all_hits if e.get("shot_id") == p.get("shot_id")]
         ok &= check(bool(paired) and paired[0].get("outcome") == p.get("rune_outcome") and
                     paired[0].get("ring") == p.get("rune_ring"),
                     "rune_hit / projectile_hit fields agree for same shot_id")
     stats = node.latest_stats()
-    evidence["statistics_before_wrong"] = stats
+    evidence["statistics"] = stats
     if stats:
         ok &= check(stats.get("rune_hits") == 5 and stats.get("rune_plate_hits") == [1, 1, 1, 1, 1],
                     "/sim/statistics rune_hits=5 and plate_hits=[1,1,1,1,1]",
                     f"hits={stats.get('rune_hits')} plates={stats.get('rune_plate_hits')}")
         ok &= check(stats.get("hits") == 0 and stats.get("plate_hits") == [0, 0, 0, 0],
                     "rune hits do not increment armor hit counters", str(stats.get("hits")))
-        ok &= check(stats.get("rune_rate", 0) > 0, "rune_rate > 0", str(stats.get("rune_rate")))
-    # Deliberate wrong-arm shot -> strict failure wrong_blade.
+        ok &= check(stats.get("rune_rate", 0) > 0 and stats.get("rune_rate", 1) < 1,
+                    "rune_rate = accepted/contacts < 1 because rejected contacts counted",
+                    str(stats.get("rune_rate")))
+        rejected_proj = [p for p in proj_rune if p.get("rune_outcome") == "wrong_blade"]
+        ok &= check(len(rejected_proj) == 2,
+                    "/sim/projectile_hit carries 2 rune_outcome=wrong_blade events",
+                    f"n={len(rejected_proj)}")
+    return ok
+
+
+def run_strict(node, evidence):
+    """Strict rules fixture (rune_wrong_hit_fails=true): wrong/duplicate hit fails."""
+    ok = True
+    ok &= check(node.wait_until(lambda: "/sim/rune_enabled" in node.enabled, 6.0),
+                "latched /sim/rune_enabled received")
+    state = node.wait_state(lambda s: s.get("state") == "inactive", 5.0)
+    ok &= check(state is not None and state.get("mode") == "small", "strict fixture starts inactive")
+    if state is None:
+        return False
+    # 1) wrong arm -> failed(wrong_blade)
     node.trigger()
     state = node.wait_state(lambda s: s.get("state") == "activating" and
                             s.get("targets", [-1])[0] >= 0, 2.0)
-    ok &= check(state is not None, "trigger for wrong-arm failure run")
+    ok &= check(state is not None, "strict run 1: trigger -> activating")
     if state is not None:
-        events = []
-        failed = None
-        for attempt in range(4):
-            current = node.latest_state()
-            if current is None or current.get("state") != "activating":
-                break
-            targets = current["targets"]
-            bad_arm = next(i for i in range(5) if i not in targets)
-            events = fire_once(node, current, bad_arm, evidence, f"wrong-arm-{attempt}", wait=0.5)
-            failed = node.wait_state(lambda s: s.get("state") == "failed", 1.0)
-            if failed is not None:
-                break
+        bad_arm = next(i for i in range(5) if i not in state["targets"])
+        events = fire_expected_hit(node, state, bad_arm, evidence, "strict-wrong-arm")
+        failed = node.wait_state(lambda s: s.get("state") == "failed", 1.2)
         wrong = [e for e in events if e.get("outcome") == "wrong_blade"]
-        ok &= check(bool(wrong) and wrong[0].get("rune_hit") is False and
-                    wrong[0].get("ring") == 0,
-                    "unlit arm projectile -> /sim/rune_hit outcome=wrong_blade, rune_hit=false, ring=0",
+        ok &= check(bool(wrong) and wrong[0].get("rune_hit") is False,
+                    "strict wrong arm: /sim/rune_hit wrong_blade, rune_hit=false",
                     str([(e.get("outcome"), e.get("rune_hit"), e.get("ring")) for e in events]))
-        ok &= check(failed is not None and failed.get("last_outcome") == "wrong_blade",
-                    "wrong arm -> failed(last_outcome=wrong_blade)",
+        ok &= check(failed is not None and failed.get("last_outcome") == "wrong_blade" and
+                    failed.get("progress") == 0 and failed.get("hits") == 0 and
+                    failed.get("gain", {}).get("duration", 1) == 0,
+                    "strict wrong arm -> failed(wrong_blade), progress/hits/gain cleared",
                     f"last={failed.get('last_outcome') if failed else None}")
-        if failed:
-            ok &= check(failed.get("progress") == 0 and failed.get("hits") == 0 and
-                        failed.get("gain", {}).get("duration") == 0,
-                        "failed clears progress/hits/gain")
-        stats = node.latest_stats()
-        evidence["statistics_after_wrong"] = stats
-        if stats:
-            ok &= check(stats.get("rune_hits") == 5, "accepted rune count unchanged by wrong hit",
-                        str(stats.get("rune_hits")))
-        proj_wrong = [p for p in node.proj_since(0) if p.get("rune_outcome") == "wrong_blade"]
-        ok &= check(bool(proj_wrong), "/sim/projectile_hit carries rune_outcome=wrong_blade",
-                    f"n={len(proj_wrong)}")
+    # 2) duplicate hit on the just-hit arm -> failed(wrong_blade)
+    inactive = node.wait_state(lambda s: s.get("state") == "inactive", 2.5)
+    ok &= check(inactive is not None, "strict failed -> inactive (auto_start off)")
+    node.trigger()
+    state = node.wait_state(lambda s: s.get("state") == "activating" and
+                            s.get("targets", [-1])[0] >= 0, 2.0)
+    ok &= check(state is not None, "strict run 2: trigger -> activating")
+    if state is not None:
+        arm = state["targets"][0]
+        first = fire_expected_hit(node, state, arm, evidence, "strict-first-hit")
+        ok &= check(any(e.get("rune_hit") is True for e in first),
+                    "strict run 2: first hit accepted", str([e.get("outcome") for e in first]))
+        after_first = node.latest_state()
+        ok &= check(after_first is not None and after_first.get("state") == "activating" and
+                    after_first.get("hits") == 1,
+                    "after first hit: still activating (no gap, immediate next target)",
+                    f"state={after_first.get('state') if after_first else None}")
+        events = fire_expected_hit(node, after_first or state, arm, evidence, "strict-duplicate-hit")
+        failed = node.wait_state(lambda s: s.get("state") == "failed", 1.2)
+        wrong = [e for e in events if e.get("outcome") == "wrong_blade"]
+        ok &= check(bool(wrong), "strict duplicate hit: /sim/rune_hit wrong_blade",
+                    str([e.get("outcome") for e in events]))
+        ok &= check(failed is not None and failed.get("last_outcome") == "wrong_blade" and
+                    failed.get("hits") == 0 and failed.get("progress") == 0,
+                    "strict duplicate hit -> failed(wrong_blade), hit history cleared",
+                    f"last={failed.get('last_outcome') if failed else None}")
+    stats = node.latest_stats()
+    evidence["statistics"] = stats
+    if stats:
+        plates = stats.get("rune_plate_hits", [])
+        ok &= check(stats.get("rune_hits") == 1 and sum(plates) == 1 and
+                    abs(stats.get("rune_rate", 0) - 1.0 / 3.0) < 0.02,
+                    "strict stats: 1 accepted hit (any arm), 2 rejected contacts, rate 1/3",
+                    f"hits={stats.get('rune_hits')} plates={plates} rate={stats.get('rune_rate')}")
     return ok
 
 
@@ -629,7 +719,7 @@ def run_disabled(node, evidence):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["big", "small", "disabled"])
+    parser.add_argument("mode", choices=["big", "small", "strict", "disabled"])
     parser.add_argument("--evidence-dir", default="/tmp")
     args = parser.parse_args()
     rclpy.init()
@@ -640,6 +730,8 @@ def main():
             ok = run_big(node, evidence)
         elif args.mode == "small":
             ok = run_small_hits(node, evidence)
+        elif args.mode == "strict":
+            ok = run_strict(node, evidence)
         else:
             ok = run_disabled(node, evidence)
     except Exception as error:  # noqa: BLE001

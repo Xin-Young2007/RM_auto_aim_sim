@@ -126,7 +126,9 @@ ARMOR 和 OUTPOST 的混白控件分别位于各自目标组；CAMERA / LIGHT �
 - `Distance = center.x − base.x`（滑条 1.0–10.0）、`Lateral = center.y − base.y`（−6.0–6.0）、`Height = center.z`（0.3–4.5，绝对世界高度）。
   滑条相对云台底座；拖动后 `center = 当前 base + (distance, lateral, height)`。用 WASD 移动底座不拖动符，
   改 Center XYZ / 其它 rune 项 / Reset / viewer 重置时滑条按 `center − base` 重新同步。
-- `Aim at rune` 调 `Engine::AimGimbalAt(符心)`（实测 pitch **0.381327 rad = 21.85°**、yaw 0.0，约 0.1 s 收敛；相机在俯仰轴前上方，故小于枪口弹道估计 0.42）；MANUAL/AUTO 均可用，
+- 命中反馈已按 Rust 对齐：无 200 ms 黑屏、无 0.15 s 闪光，命中瞬间下一组立即点亮（`snapshot.blackout=false`、`flash_arm=-1` 保留兼容）；大符命中臂只亮 `legging_1`，小符命中臂亮 `target_activated`+三灯；错靶/重复命中默认宽容（`rune_wrong_hit_fails=false`）。
+
+`Aim at rune` 调 `Engine::AimGimbalAt(符心)`（实测 pitch **0.381327 rad = 21.85°**、yaw 0.0，约 0.1 s 收敛；相机在俯仰轴前上方，故小于枪口弹道估计 0.42）；MANUAL/AUTO 均可用，
   AUTO 下会清空此前锁存的 ROS 角度命令（`CommandMailbox::ClearAngleCommands`），下一条新命令再接管。
 - 常显暗色机构材质随跟进版抬亮：`rune_dark` rgba 0.24/0.24/0.27 + emission 0.40（底座/骨架）、
   `rune_dark_plate` 0.32/0.32/0.36 + emission 0.40（未点亮靶盘/R 底板）、R 未通电 0.34 + emission 0.35；
@@ -145,10 +147,10 @@ ARMOR 和 OUTPOST 的混白控件分别位于各自目标组；CAMERA / LIGHT �
 | Direction | `rune_direction` | `random` | `cw`/`ccw`/`random`（UI 显式写入 CW/CCW；改方向时大符正弦按新方向重算、角度连续）|
 | LED white mix | `rune_light_whiteness` | 0.06 | [0,1]，与四板/前哨站同算法；`Restore YAML look` 恢复 |
 | Auto start | `rune_auto_start` | true | 未激活等待后自动进入正在激活（练习模式）|
-| Strict rules | `rune_wrong_hit_fails` | true | true=2027 规则错靶/黑屏命中/重复命中即失败；false=Rust 宽容模式 |
+| Strict rules | `rune_wrong_hit_fails` | `false` / `false` | **Strict rules** 开关。默认 `false`（Rust `FUNNY=true`）：错靶/重复命中只记 `wrong_blade`、不失败；`true` = 2027 严格规则：错靶/重复命中立即失败。与 `sim.yaml` 默认一致 |
 | Restart run | —（动作）| — | 立即重开一轮，保留大符累计激活次数 |
 | Reset rune | —（动作）| — | 恢复启动配置（位置/朝向/大小/颜色/混白/自动开始/严格规则）、累计次数、状态与 rune 统计；不改 viewer 相机/外观 |
-| State / Geometry | —（只读）| — | 10 行状态读数（每行 ≤20 字符，黑屏状态带 `*`）与几何提示 |
+| State / Geometry | —（只读）| — | 10 行状态读数（每行 ≤20 字符；无黑屏 `*`；`Last: ignored hit` 宽容错靶/`wrong target` 严格失败）与几何提示 |
 | （无 UI）| `rune_initial_angle` | 0.0 | 0 号臂初始径向角 rad |
 | （无 UI）| `rune_inactive_delay` | 1.0 | 未激活/失败恢复/激活结束后的等待 [0,120] s |
 | （无 UI）| `rune_activated_hold` | 6.0 | 已激活展示 [0,600] s；0 = 按规则增益时长（30–60 s / 小符 45 s）|

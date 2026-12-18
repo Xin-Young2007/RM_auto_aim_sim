@@ -5,8 +5,11 @@ Makes an EGL GL context current (MuJoCo 3.3.7 bundled EGL), calls RunRuneRenderP
 build/rm_auto_aim_sim/libaim_render_probe.so (tests/render_probe.cpp), then converts every
 PPM to PNG with /usr/bin/python3 + PIL. The probe writes <outdir>/rune_report.txt with the
 snapshot, material visibility map and pixel statistics for every state, and fails on any
-mismatch (exit != 0). States: inactive, small highlight/hit-flash/hit/activated, big
-group1/secondary/blackout/group2..5/group5-secondary/activated, failed, red, disabled,
+mismatch (exit != 0). States (Rust-aligned feedback: no blackout gap, no hit flash,
+immediate next group, forgiving wrong/duplicate hits by default): inactive, small
+highlight/hit-immediate/duplicate-forgiven/activated, big group1/first-hit(V-frame only)/
+secondary-no-flash/group2-immediate/group2-secondary/group3..5/group5-secondary/activated,
+big duplicate-forgiven/wrong-forgiven, strict wrong+duplicate failure, red, disabled,
 re-enabled, plus neutral-lit free-camera wide views.
 
 Usage (from the repo root, after `bash build.sh`):

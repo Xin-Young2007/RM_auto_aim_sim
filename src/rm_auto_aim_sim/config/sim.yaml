@@ -90,7 +90,7 @@ rm_auto_aim_sim:
     rune_inactive_delay: 1.0      # 未激活/失败恢复/已激活结束后的等待时间 [s, >=0]；auto_start 时到点自动开始。
     rune_activated_hold: 6.0      # 已激活展示时长 [s]；0 表示按规则增益时长（大符 30~60 s，小符 45 s）停留。
     rune_failed_hold: 1.5         # 激活失败后的恢复等待 [s, >0]；随后回到未激活。
-    rune_wrong_hit_fails: true    # UI: Strict rules；true = 2027 规则（击中未点亮靶/黑屏期即失败）；false = Rust FUNNY 忽略错靶。
+    rune_wrong_hit_fails: false   # UI: Strict rules；false（默认）= Rust FUNNY：错靶/重复命中忽略不失败；true = 2027 严格规则：击中未点亮靶即失败。
     rune_seed: 1                  # 随机种子（方向、每两组/次激活的 a/omega、靶位）；0 = 每次启动随机。
     rune_activation_count: 0      # 大符累计已激活次数初值 [0,2]；>=1 后有效检测半径 105 mm，>=2 后 60 mm。
 

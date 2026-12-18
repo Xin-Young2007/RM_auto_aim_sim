@@ -21,9 +21,9 @@ namespace rm_auto_aim_sim {
 // 300 mm effective detection, three 20 mm light bands (15-35 / 55-75 / 115-135 mm),
 // centre R mark Phi 106 mm.
 //
-// Mechanics (rules + Rust hit feedback):
+// Mechanics (RMUC 2027 rules + Rust simulator hit feedback):
 //   * small rune: constant pi/3 rad/s; 5 groups x 1 randomly highlighted un-hit arm;
-//     2.5 s hit window, 200 ms dark gap between groups, 20 s global window.
+//     2.5 s hit window, 20 s global window.
 //   * big rune: pi/3 rad/s unless activating; while activating the signed speed is
 //     dir*(a*sin(omega*t)+b), a in [0.780,1.045], omega in [1.884,2.000],
 //     b = 2.090-a, all reset when entering activating and integrated analytically.
@@ -31,10 +31,26 @@ namespace rm_auto_aim_sim {
 //     allowed); first hit <= 2.5 s, optional second hit <= 1.0 s; up to 10 hits;
 //     ring score 1..10 by radius (15 mm bands); detection radius shrinks from
 //     150 mm to 105 mm (after 1 successful activation) and 60 mm (after 2).
-//   * wrong highlighted arm, 2.5 s timeout or 20 s global timeout fail the
-//     activation (rune_wrong_hit_fails can restore the Rust forgiving behaviour).
-//   * accepted hits immediately switch the hit arm's lights and start a short flash;
-//     the remaining highlighted target keeps its target pattern and flowing arrows.
+//   * HIT FEEDBACK follows the Rust simulator (at_vision_simulator/src/robomaster/
+//     power_rune.rs on_target_hit + visibility.rs):
+//       - accepted hit switches the hit arm's lamps immediately and the next group is
+//         selected in the same instant: small -> next un-hit arm highlighted; big ->
+//         remaining target stays highlighted for the 1 s secondary window; after the
+//         second hit / secondary expiry the next group is highlighted immediately.
+//         There is no dark gap and no hit flash (Rust has neither).
+//       - small hit arm: outer ring (target_activated) + all three legging lights;
+//         big hit arm: target goes dark (no outer ring) + legging_1 only;
+//         completed: centre ring + padding + legging 1/2/3; highlighted arm: active
+//         pattern + flowing arrows. R is powered while activating/activated.
+//       - wrong / duplicate hits (non-highlighted arm, already-hit arm) are ignored
+//         like Rust's FUNNY=true: no state change and no failure, only rejected-hit
+//         statistics. Set rune_wrong_hit_fails=true ("Strict rules") for the literal
+//         2027 rule where hitting a non-highlighted arm fails the activation.
+//   * primary 2.5 s timeout and 20 s global timeout fail the activation; the optional
+//     big secondary window expiring is not a failure.
+//   * The 2027 five-group / up-to-10-hit big structure is kept (Rust's Large mode only
+//     ever activates each arm once and completes at 5 hits); the 20 s global window
+//     starts when entering activating (Rust rebuilds it each round).
 //
 // Visual state is driven through per-geom materials: hidden = alpha 0 / emission 0,
 // visible = team colour blended toward white by light_whiteness, alpha 1, emission 1.
@@ -50,7 +66,7 @@ struct RuneSettings {
   double inactive_delay = 1.0;                   // [s]
   double activated_hold = 6.0;                   // [s]; 0 = rule gain duration (30-60 s)
   double failed_hold = 1.5;                      // [s]
-  bool wrong_hit_fails = true;                   // 2027 rule; false = Rust FUNNY behaviour
+  bool wrong_hit_fails = false;                  // false = Rust FUNNY (default); true = 2027 strict
   unsigned int seed = 1;                         // 0 = random_device
   int activation_count = 0;                      // initial cumulative big activations (0..2)
 };
@@ -66,8 +82,6 @@ class RuneTarget {
   static constexpr double kPrimaryWindow = 2.5;      // s
   static constexpr double kSecondaryWindow = 1.0;    // s (big, after first hit)
   static constexpr double kGlobalWindow = 20.0;      // s
-  static constexpr double kBlackout = 0.2;           // s between groups
-  static constexpr double kHitFlash = 0.15;          // s visual hit feedback
   static constexpr double kRingWidth = 0.015;        // m per ring
   static constexpr double kSmallGainDuration = 45.0; // s
   static constexpr double kBigAmplitudeMin = 0.780;
@@ -115,7 +129,6 @@ class RuneTarget {
   double AngularSpeed() const;
 
  private:
-  enum class Pending { kNone, kBlackout, kChooseGroup };
   // Toggleable visuals store the MuJoCo material id of their unique glow material.
   struct Visual {
     int target_active = -1;
@@ -136,8 +149,6 @@ class RuneTarget {
   void EnterActivated();
   void EnterFailed(const char* reason);
   void ChooseGroup();
-  void StartBlackout();
-  void AfterGroup();
   void UpdateDetectionSettings();
   void UpdateBenefit();
   void UpdateAngularState();
@@ -148,7 +159,7 @@ class RuneTarget {
   int PickArm(const std::vector<int>& candidates);
   void ApplyVisuals();
   void ApplyLampMaterials();
-  void SetMaterial(int material_id, bool visible, bool glow, double whiteness_boost = 0.0);
+  void SetMaterial(int material_id, bool visible, bool glow);
   void WritePose(mjData* data) const;
 
   bool enabled_ = true;
@@ -173,17 +184,13 @@ class RuneTarget {
 
   // Mechanics.
   RuneState state_ = RuneState::kInactive;
-  Pending pending_ = Pending::kNone;
   double clock_ = 0.0;
   double state_start_ = 0.0;
   double inactive_deadline_ = 0.0;
   double target_deadline_ = 0.0;
   double secondary_deadline_ = 0.0;
   double global_deadline_ = 0.0;
-  double blackout_deadline_ = 0.0;
   double hold_deadline_ = 0.0;
-  double flash_until_ = 0.0;
-  int flash_arm_ = -1;
   int progress_ = 0;  // completed groups 0..5
   bool secondary_ = false;
   std::array<int, 2> targets_{-1, -1};

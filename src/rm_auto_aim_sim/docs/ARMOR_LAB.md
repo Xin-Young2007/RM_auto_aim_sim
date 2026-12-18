@@ -192,11 +192,11 @@ POWER RUNE 面板底部 **Enabled** 切换（取消后整机停放到场外，�
 | `rune_color` / `rune_light_whiteness` | `blue` / 0.06 | 队伍色与混白（与四板/前哨站同算法）|
 | `rune_auto_start` / `rune_inactive_delay` | true / 1.0 s | 练习模式自动开始与未激活等待 |
 | `rune_activated_hold` / `rune_failed_hold` | 6.0 s / 1.5 s | 已激活展示（0 = 规则增益 30–60 s / 小符 45 s）与失败停留 |
-| `rune_wrong_hit_fails` | true | 2027 严格规则：错靶/黑屏期命中/重复命中即失败；false = Rust FUNNY 宽容模式 |
+| `rune_wrong_hit_fails` | false | **默认 false** = Rust FUNNY 宽容：错靶/重复命中（`wrong_blade`）忽略、不失败（手动连发安全）；true = 2027 严格规则：错靶/重复命中立即失败 |
 | `rune_seed` | 1 | 随机种子（0 随机）；可复现方向/靶位/a/ω |
 | `rune_activation_count` | 0 | 大符累计激活次数初值 0..2（1→检测半径 105 mm，2→60 mm）；运行中由成功激活累加 |
 
-规则要点：2.5 s 主窗口、大符 1.0 s 第二靶窗口、200 ms 组间黑屏、20 s 全局窗口（安全网）；
+规则要点：2.5 s 主窗口、大符 1.0 s 第二靶窗口、20 s 全局窗口（安全网）；命中反馈按 Rust 对齐：无 200 ms 黑屏、无 0.15 s 闪光，命中瞬间下一组立即点亮（小符命中臂外圈+三灯、大符命中臂仅 V 框）；错靶/重复命中默认宽容忽略，Strict rules 可切回 2027 严格失败；
 `ring = clamp(11−ceil(round(radial_mm)/15),1,10)`（环 1 最外 135–150 mm、环 10 中心 0–15 mm）；
 大符按平均环与命中臂数查表 5-22/5-23（攻击 150/200/300%、防御 25/50%、冷却无/2/3/5 倍、30–60 s、750 经验），
 小符 45 s / 防御 25% / 额外经验上限 1200。**面板与 Gimbal 可见性（2026-12 跟进版）**：POWER RUNE 面板已上移到右侧栏第 1 个 section（AUTO AIM LAB 正下方；

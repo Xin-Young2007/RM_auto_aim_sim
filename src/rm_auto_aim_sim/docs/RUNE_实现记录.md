@@ -62,7 +62,7 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
   `RuneTarget::BindObjects` 会校验 67 个切换材质不重复，否则启动抛错。
 - 全部发光材质由 `RuneTarget` 通过 `geom_matid → mat_rgba / mat_emission` 驱动：
   可见 = 队伍色按 `light_whiteness` 混白 + alpha 1 + emission 1；隐藏 = alpha 0 + emission 0；
-  R 未通电 = 深灰（0.05,0.05,0.05）alpha 1 emission 0。命中闪光额外 +0.60 混白（0.15 s，夹在 [0,1]）。
+  R 未通电 = 深灰（0.34 + emission 0.35，§7.1 抬亮）；命中反馈无闪光（Rust 对齐，§7.2）。
 - `lab.xml` 添加一次 `<include file="rune.xml" />`；`Engine` 在模型含 `rune_center` 时创建 `RuneTarget`。
 - 几何/编译实测（`tests/check_rune_geometry.py`）：5 臂 r=0.7000 m、间隔 72.00°、法线 (−1,0,0)；
   碰撞圆柱 r=0.150 半高 0.010、位于靶心；靶盘实测 Φ300.0 mm（规则名义 Φ308/有效 Φ300）；
@@ -74,27 +74,28 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
 `HandleContact(event, data)` 由 `ProjectilePool` 命中回调在**同一物理步**内调用（先于 `Advance`），
 因此命中灯效/计时在下一帧相机前就生效。计时用 `clock_`（仅 enabled 时推进）与绝对 deadline，容差 1e-9 s。
 
-- 进入 `activating`（`EnterActivating`）：清空 progress/hits/rings/arm_hits/目标/黑屏/闪光/增益；
+- 进入 `activating`（`EnterActivating`）：清空 progress/hits/rings/arm_hits/目标/增益（无黑屏/闪光状态）；
   `global_deadline = clock + 20`；大符抽取 `a∈[0.780,1.045]`、`ω∈[1.884,2.000]`（`b=2.090−a`）、`t=0`、
-  `angle0=angle`；立即 `ChooseGroup()`（首组无入场黑屏）；小符 `detection_radius` 恒 0.150。
+  `angle0=angle`；立即 `ChooseGroup()`（首组即时点亮）；小符 `detection_radius` 恒 0.150。
 - `ChooseGroup`：小符从 `arm_hits[i]==0` 的臂中随机 1 个；大符从 5 臂随机 2 个不同臂（`PickArm` 不放回）；
   `target_deadline = clock + 2.5`。
-- 接受命中（正面且径向 ≤ `DetectionRadius()`、activating、非黑屏、臂在 `targets_` 内）：
-  `ring = clamp(11 − ceil(round(radial_mm)/15), 1, 10)`；`hits++`、`rings_`、实时 `average_ring_`、`arm_hits[arm]++`、
-  `flash_arm/flash_until`。小符：移除该臂、`progress++`，≥5 → `EnterActivated()`，否则 `StartBlackout()`。
-  大符：第一次命中（`!secondary_`）→ 移除该臂、`progress++`、`secondary_=true`、`target_deadline=∞`、
-  `secondary_deadline=clock+1.0`（第 5 组同样给 1 s）；第二次命中（`secondary_`）→ 移除剩余臂、`secondary_=false`，
-  `progress_≥5` → `EnterActivated()`，否则 `StartBlackout()`。
-- `Advance` 优先级：全局超时（`global_timeout`）→ 黑屏结束（`ChooseGroup`）→ 大符第二靶超时
-  （`secondary_=false`；`progress_≥5` → `EnterActivated()`，否则 `StartBlackout()`）→ 主窗口超时
-  （`target_timeout`）→ 激活/失败停留结束（`EnterInactive`）。
+- 接受命中（正面且径向 ≤ `DetectionRadius()`、activating、臂在 `targets_` 内）：
+  `ring = clamp(11 − ceil(round(radial_mm)/15), 1, 10)`；`hits++`、`rings_`、实时 `average_ring_`、`arm_hits[arm]++`。
+  **Rust 即时反馈**：小符：移除该臂、`progress++`，≥5 → `EnterActivated()`，否则**同瞬间** `ChooseGroup()`
+  （下一未命中臂立即点亮；无黑屏）。大符：第一次命中（`!secondary_`）→ 移除该臂、`progress++`、`secondary_=true`、
+  `target_deadline=∞`、`secondary_deadline=clock+1.0`（第 5 组同样给 1 s）；第二次命中（`secondary_`）→ 移除剩余臂、
+  `secondary_=false`，`progress_≥5` → `EnterActivated()`，否则**同瞬间** `ChooseGroup()`（下一组立即点亮；无黑屏）。
+- `Advance` 优先级：全局超时（`global_timeout`）→ 大符第二靶超时（`secondary_=false`；`progress_≥5` → `EnterActivated()`，
+  否则 `ChooseGroup()` 立即下一组）→ 主窗口超时（`target_timeout`）→ 激活/失败停留结束（`EnterInactive`）。
+  没有黑屏计时分支。
 - `HandleContact` 判定顺序：`enabled` → 臂号有效 → **背面**（`dot(velocity, target_normal) ≥ 0` → `backside`，
   不进统计、不改状态）→ 径向 > `DetectionRadius()+1e-9` → `outside_detection`（计入 contacts/rejected，**不失败**）
-  → 状态非 activating → `inactive/activated_state/failed_state` → 黑屏 → `wrong_blade`（严格则 `EnterFailed`）
-  → 非点亮臂 → `wrong_blade`（严格则 `EnterFailed`）→ 接受。
+  → 状态非 activating → `inactive/activated_state/failed_state` → 非点亮臂/已命中臂 → `wrong_blade`：
+  `wrong_hit_fails=false`（默认）只 `rejected++`、`last_outcome="wrong_blade"`，**不改状态/目标/计时/视觉**；
+  `wrong_hit_fails=true` 才 `EnterFailed("wrong_blade")`。否则接受。
 - `EnterActivated`：`total_activations_++`；大符 `activation_count_++`；`UpdateBenefit()`（平均环与增益表）；
   停留 = `activated_hold>0 ? activated_hold : gain_duration`；`last_outcome="activated"`。
-- `EnterFailed`：清空进度/命中/环/臂计数/目标/黑屏/**增益**；`last_outcome=reason`；停留 `failed_hold` 后 `EnterInactive`。
+- `EnterFailed`：清空进度/命中/环/臂计数/目标/**增益**；`last_outcome=reason`；`ApplyVisuals()` 全灭；停留 `failed_hold` 后 `EnterInactive`。
 - `EnterInactive`：清空进度/命中/环/臂计数/增益；保留 `last_outcome`；`auto_start` 时 `inactive_deadline=clock+delay`。
 - `Configure`：校验后实时应用 center/heading/color/whiteness/auto_start/失败策略等；**不调用 `mj_setConst`**；
   仅在 `auto_start`/`inactive_delay` 变化时重置未激活计时；模式切换 → 重开一轮并把大符累计次数恢复为启动值；
@@ -115,22 +116,29 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
 `cooling = avg≤3 ? 0 : (avg≤8 ? 2 : (avg≤9 ? 3 : 5))`；`experience = 750`。
 小符固定 `45 s / 0 / 25 / 0 / 1200`。
 
-## 4. 视觉映射（`RuneTarget::ApplyVisuals`）
+## 4. 视觉映射（`RuneTarget::ApplyVisuals`，Rust 对齐）
+
+**Rust 灯图**（`power_rune.rs::RuneVisual::apply` + `visibility.rs`）：高亮/待打靶 = `target_active` + `arrows`；
+小符命中臂 = `target_activated` + `legging_1/2/3`；大符命中臂 = **仅 `legging_1`**（靶盘暗、无 `target_activated`、无闪光）；
+已完成 = `target_completed` + `padding` + `legging_1/2/3` + `progress_0..4`；R 在 activating/activated 通电。
+无黑屏、无闪光（`blackout` 恒 false、`flash_arm` 恒 −1，保留字段兼容）；命中臂若在后续大符组再次被点亮，高亮优先
+（只显示 `target_active`+`arrows`，不显示历史 `legging_1`）。
 
 | 状态 | 规则 |
 |---|---|
 | 未激活/失败/停用 | 全部切换材质灭；R 未通电（停用时连 R 也灭，且整机停放场外）|
-| activating 非黑屏 | 高亮臂（`targets_` 非 −1）：`target_active+arrows`；`legging_1/2/3` 关（即使曾命中过）|
-| 小符命中臂 | `target_activated` + `legging_1/2/3`（黑屏期间保持；不亮 `padding`）|
-| 大符命中臂 | 闪光 0.15 s：`target_activated`+`legging_1`（+0.60 混白）；之后仅 `legging_1`；`legging_2/3`、`padding` 不亮 |
+| activating 高亮臂（`targets_` 非 −1）| `target_active+arrows`；`legging_1/2/3` 关（即使曾命中过；高亮优先）|
+| 小符命中臂 | `target_activated` + `legging_1/2/3`（不亮 `padding`；无闪光；命中瞬间即亮，与下一靶同帧可见）|
+| 大符命中臂 | **仅 `legging_1`**（V 框+实心中轴）；`target_activated`/`target_active`/`arrows`/`legging_2/3`/`padding` 不亮；无闪光 |
 | 大符进度段 | 非高亮臂显示 `progress_0..display_progress−1`（`display = secondary ? progress−1 : progress`）；高亮臂隐藏（箭头占用中轴）|
-| 黑屏 200 ms | 待打靶/箭头/进度/`padding`/`target_completed` 全灭；**命中臂确认灯保持**（小符 `target_activated+legging_1/2/3`；大符 `legging_1` + 0.15 s 内闪光）；R 保持亮 |
+| 大符第二靶窗口 | 剩余 1 靶保持 `target_active+arrows`；命中臂 `legging_1`；进度段仍为 `progress−1`；无黑屏/闪光 |
+| 大符第二靶命中 / 1 s 到期 | 下一组 2 靶**同瞬间**点亮 `target_active+arrows`；进度段跳到新 `display_progress`；无黑屏空档 |
 | 已激活 | 五臂 `target_completed+padding+legging_1/2/3+progress_0..4`；箭头/`target_active`/`target_activated` 灭；R 亮 |
 
-设计说明：黑屏“待打靶灭、命中臂亮”是对规则“灯效熄灭至多 200 ms”的刻意细化（Rust 式即时命中反馈，
-200 ms 空档仍表现为待打靶/进度闪烁与跳变）；大符命中臂亮 `legging_1`（V 框）来自 Rust；进度段是本项目为
-规则“灯臂中部亮起约 1/5”新增的 5 个盒体（POWER.glb 无此几何），因此与箭头同占中轴时优先箭头、进度段只在
-非高亮臂显示。详见 `RUNE_GUIDE.md` §8。
+设计说明：命中反馈完全按 Rust（`on_target_hit` 即时切组 + `RuneVisual::apply` 灯图）；2027 五组/双靶/最多 10 命中与
+20 s 全局窗口保留（Rust Large 每条臂只激活一次、≤5 命中、20 s 每轮重置，见 RUNE_GUIDE §8.3）；错靶/重复命中默认宽容
+（`rune_wrong_hit_fails=false`），`Strict rules` 可切回 2027 严格失败；进度段是本项目为规则“灯臂中部亮起约 1/5”
+新增的 5 个盒体（POWER.glb 无此几何），与箭头同占中轴时优先箭头、进度段只在非高亮臂显示。详见 `RUNE_GUIDE.md` §5/§8。
 
 ## 5. 集成点（新增模块接入清单）
 
@@ -157,25 +165,27 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
 `Engine::CopyRenderSettings` 已包含 `mat_rgba/mat_emission` 等数组，独立相机线程的模型副本会同步 rune 材质；
 `RuneTarget` 不再使用 `mj_setConst`（全部几何 XML 定型），因此不会重置四板/前哨站关节角。
 
-## 6. 测试与验证结果（2026-12-18）
+## 6. 测试与验证结果（2026-12-18；命中反馈重写后已复验）
 
 - `bash build.sh`：**ctest 6/6 通过**——`gimbal_projectile_lifecycle`、`armor_target_statistics`、
-  `outpost_mechanics_continuous_yaw`、`rune_mechanics`（约 1.1 s）、`configuration_contract`（sim.yaml 128 参数）、
-  `bounded_camera_publication`。
-- `rune_tests.cpp` 覆盖：位姿/72°/0.7 m/碰撞体/材质唯一与颜色/heading/禁用停放/Reset；小符 5 组（环 10/7/9/1/1、
-  超时、错靶、黑屏、外部检测、背面、未激活/已激活/失败忽略、四命中后重复命中失败）；大符 5 组（双靶、第二靶窗口、
-  第 5 组 10 命中与 9 命中两条路径、进度灯滞后、黑屏、错靶、主超时、全局超时单步分支、解析积分与速度公式、
-  重亮臂只亮靶图案+箭头）；检测半径配置 1/2（60/105 mm 边界 104/105/106、59/60/61 与 outside 优先）；
-  增益表（5/9/10 命中与 avg 7.0/9.11/9.67/10.0）；确定性 seed；真实 17 mm 弹丸命中/错靶/装甲回归；
-  宽容模式；auto_start/Trigger/失败恢复/规则时长 hold。
-- 另有独立探针与 ROS 端到端脚本：`tests/run_rune_render_test.py` 24 状态渲染 + `rune_report.txt`；
-  `tests/run_ros_case.sh big|small|disabled`（隔离 `ROS_DOMAIN_ID=93`）：big 30/30、small 31/31（真实弹丸 5 发
-  5 中完成小符激活、错靶失败、`/sim/rune_hit` 与 `/sim/projectile_hit` 一致、统计独立）、disabled 全过。
-  截图与摘要见 `/home/twy/RM_Simulation/screenshots/rune_*.png` 与 `rune_verification_report.txt`。
-- 性能：模型编译 0.06 s（热）/≈0.5 s（冷）；render ceiling rune ON 1242 FPS vs OFF 1176 FPS；
-  step 0.080 vs 0.079 ms；带 NVIDIA 环境 viewer 相机 149.96–150.1 FPS（llvmpipe 基线约 34–42 FPS，非回归）。
-- 回归：四板/前哨站全部 ctest 与 `RunRenderProbe/RunLabRenderProbe/RunDarkRenderProbe/RunShaderRenderProbe/
-  RunAsyncQueueProbe/RunOutpostRenderProbe` 在 rune 存在于场景且可启用时通过；rune 命中不污染 armor/outpost 统计。
+  `outpost_mechanics_continuous_yaw`、`rune_mechanics`、`configuration_contract`、`bounded_camera_publication`。
+- `rune_tests.cpp`（重写）：Rust 即时反馈（命中同瞬间下一组、无黑屏/无闪光，`blackout=false flash_arm=-1`）、
+  小符命中臂外圈+三灯/下一靶同帧、大符命中臂仅 `legging_1`（`target_activated` 不亮）、1 s 第二靶窗口与显示进度滞后、
+  第 5 组 10 命中与 9 命中两路径、重亮臂高亮优先、宽容错靶/重复命中（`TestForgivingWrongHits`：状态/目标/视觉不变、
+  rejected++、last=wrong_blade，随后仍完成）、严格错靶与严格重复命中 → Failed、真实弹丸错靶忽略+下一发接受、
+  环数/半径（150/105/60 mm 边界）、增益表、确定性、auto_start/Trigger/失败恢复/规则时长 hold、AimGimbalAt 等。
+- 渲染探针 `tests/run_rune_render_test.py`：重写为 25 帧 + 逐项断言（无黑屏/闪光帧；小符同帧命中、大符 V 框 only、
+  即时下一组、宽容重复/错靶、严格失败、红/停用/恢复、宽视角），全过；报告并入 `screenshots/rune_verification_report.txt`。
+- ROS 端到端（`ROS_DOMAIN_ID=96`，真实弹丸）：`run_ros_case.sh big` 30/30、`small` 31/31（默认宽容：5 命中完成 +
+  重复命中已命中臂忽略 + 错靶忽略，`rune_hits=5, contacts=7, rejected=2`）、`strict` 12/12（错靶/重复命中 → Failed）、
+  `disabled` 8/8；`/sim/rune_hit`、`/sim/projectile_hit`、`/sim/statistics` 三处一致。
+- Viewer 实拍：ui-ros task-7 干净取证（`rune_25`–`rune_34`）+ verify task-8 独立会话（`rune_46`–`rune_48`，small 宽容：
+  命中帧 `progress=1 hits=1 targets=[1,-1]`；重复命中 `wrong_blade` 忽略后继续完成 5 命中，`rings=[9,8,7,8,8]`、
+  `contacts=6 accepted=5 rejected=1`）；`rune_31` 读显 `Last: ignored hit`、无 Failed（对应用户反馈场景）。
+- 既有回归：`run_render_test.py`（全部探针 + rune 段）通过；四板/前哨站 ctest 与各渲染探针在 rune 存在时全过；
+  rune 命中不污染 armor/outpost 统计。
+- 性能：模型编译 0.06 s（热）/≈0.5 s（冷）；render ceiling rune ON 1242 FPS vs OFF 1176 FPS；step 0.080 vs 0.079 ms；
+  NVIDIA 环境 viewer 相机 149.96–150.1 FPS（llvmpipe 基线约 34–42 FPS，非回归）。
 
 ## 7. 踩坑记录
 
@@ -185,7 +195,7 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
 3. **glTF Y-up → MuJoCo Z-up**：符面在 XY 平面（法线 +Z）不转；底座 BASE 单独处理并拉伸落地。
 4. **MuJoCo 网格自动惯性系**：编译器把 mesh 顶点转到自动惯性主轴（`mesh_pos/mesh_quat`），
    用 Python 读 `model.mesh_vert` 做局部坐标检查会被误导；布局/尺寸以 OBJ 或渲染为准。
-5. **可切换材质必须唯一**：67 个切换 geom 各用独立材质，`BindObjects` 会检查；`target_disabled` 共用 `rune_dark`。
+5. **可切换材质必须唯一**：67 个切换 geom 各用独立材质，`BindObjects` 会检查；常显机构用 `rune_dark`/`rune_dark_plate`（§7.1），绝非切换材质。
 6. **R 字形 z-fighting**：导出时 +1.0 mm 前移。
 7. **UI 索引/宽度**：section/item 索引全部常量（`kRun*`），改 section 顺序不再漏项；1280×720 下 STATIC 值列
    实际仅约 21 字符，读数每行需 ≤20 字符（超长会被截断）。
@@ -197,13 +207,20 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
    但都低于 140 亮度阈值。亮场景下机身偏浅灰。
 10. **ROS 多进程串扰**：默认 `ROS_DOMAIN_ID=0` 下多个仿真的 `/sim/rune_state`、`/sim/rune_hit`、`/sim/statistics`
     会混流（每个仿真的 `shot_id` 都从 1 开始，易误判“重号事件”）。所有 ROS 验收用独立 domain（脚本默认 93）。
-11. **自动连发 + 严格规则**：15 Hz 连发时第二发打在同一已命中臂上即 `wrong_blade` → Failed（规则如此）；
-    练习需点射/停火，或用 `rune_wrong_hit_fails: false`（取消 Strict rules）。
-12. **20 s 全局超时为安全网**：实时 2000 Hz 下，未命中会先触发 2.5 s 主超时；满命中流程最多 18.3 s < 20 s，
+11. **手动连发/重复命中与 Strict rules**：默认 `rune_wrong_hit_fails=false`（Rust `FUNNY=true`）——15 Hz 连发第二发
+    打在同一已命中臂上只产生 `wrong_blade`（UI `Last: ignored hit`），状态/灯效/计时不变、不失败；只有勾上 **Strict rules**
+    （`true`）才立即 Failed。用户反馈的“手动打中之后反馈不对/整轮 Failed”即旧默认 strict + 旧 200 ms 黑屏/闪光所致（§7.2）。
+12. **20 s 全局超时为安全网**：实时 2000 Hz 下，未命中会先触发 2.5 s 主超时；无黑屏后满命中流程最多 17.5 s < 20 s，
     因此实时运行观察不到 `global_timeout`（仅单步大 dt/未来时序变化才会触发；`rune_mechanics` 用单步 20.5 s 覆盖）。
+    注意 20 s 从进入 activating 起算、换组**不**重置（Rust 每轮重建 20 s，见 RUNE_GUIDE §8.3）。
 13. **弹丸首接触统计**：`projectile_hit_lifetime: 2.0` 使已命中弹丸继续参与碰撞 2 s，但每发只产生一次 `HitEvent`
     （`slot.hit_time` 守卫）；不要据此误判重复命中。
-14. **黑屏期间命中臂灯效**：contract 初稿写“全灭”，实现改为“待打靶/进度灭、命中臂保留”；探针/测试/文档均已按最终语义。
+14. **`blackout` / `flash_arm` 是兼容字段**：Rust 对齐后恒为 `false` / `-1`；ROS 消费方不要再用它们做“黑屏/闪光”判断。
+    旧 contract/探针里的黑屏帧、闪光帧、+0.60 混白断言已删除（§7.2）。
+15. **宽容错靶也要记 rejected**：`wrong_blade` 默认不改状态，但 `contacts++`、`rejected++`、`last_outcome="wrong_blade"`，
+    `/sim/rune_hit` 与 `/sim/projectile_hit` 照常发布（`rune_hit=false, ring=0`）；`rune_rate=accepted/contacts` 会因错靶下降。
+16. **第二靶窗口期间 `targets[0]` 可能为 −1**：剩余靶可在任一槽（如 `[-1, 4]`），消费方/测试应取非 −1 项；
+    `target_remaining=0` 而 `secondary_remaining>0`；小符不会重新点亮已命中臂。
 
 ## 7.1 跟进版（2026-12-18 晚）：Gimbal 可见性、位置滑条与 Aim at rune
 
@@ -232,12 +249,38 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
    拖滑条 → `center = 当前 base + (d,l,h)`；改 Center XYZ/其它项/Reset/viewer 重置后 `SyncRunePositionFromCenter`
    按 `center−base` 回写；WASD 移动底座不拖动符。Aim 按钮调用 `AimGimbalAt(Settings().center)`，不改 rune 状态/模式/开火。
 4. **复验**：ctest 6/6；`run_rune_render_test.py` 24 状态断言全过（暗场 `bright=0/glow=0` 保持、未激活/失败非黑像素大增）；
-   `run_render_test.py`（全部既有探针 + rune 段）通过；viewer Gimbal/Orbit 截图（rune_28–39）；XTest 实测
+   `run_render_test.py`（全部既有探针 + rune 段）通过；viewer Gimbal/Orbit 截图（现编号 rune_35–rune_44，命中反馈另见 rune_25–rune_34/46–48）；XTest 实测
    Aim at rune（MANUAL：pitch 0→0.381327 rad、yaw 0，画面 Pitch 0.381；AUTO 由 Lead 测试：先发旧 `/gimbal/target_pitch`
    再点 Aim 仍收敛，新命令可接管）、
    Color Red/Blue、Size Small/Big、Height 滑条降到 ~1.7 平视可见、Center XYZ↔滑条同步、Reset/Restart/Enabled。
 5. **局限**：Aim 只对准符心（不预测旋转/弹道）；AUTO 下点 Aim 会清掉旧的角度锁存命令；滑条是相对底座量，
    底座移动后需一次 rune 编辑/Reset 才刷新显示；抬亮材质在亮场景偏浅灰。
+
+## 7.2 命中反馈重写（2026-12-18 晚，Rust 对齐；Lead 改核心、verify 复验）
+
+用户反馈：“击打逻辑不太对……手动打中之后反馈效果机制不对……去看看 rust 里面的打中机制是咋写的，然后把 mujoco 里面的改对”。
+Lead 对照 `at_vision_simulator/src/robomaster/power_rune.rs`（`on_target_hit`、`RuneVisual::apply`、`visibility.rs`、`FUNNY=true`）重写核心：
+
+1. **移除 200 ms 黑屏**：`StartBlackout/kBlackout/Pending` 删除；`snapshot.blackout` 恒 `false`；命中后没有暗场空档
+   （小符命中即点亮下一未命中臂；大符第二靶命中/1 s 到期即点亮下一组）。
+2. **移除 0.15 s 命中闪光**：`kHitFlash/flash_arm_/whiteness +0.60` 删除；`snapshot.flash_arm` 恒 `-1`。
+3. **即时下一组**：接受命中同瞬间 `ChooseGroup()`；大符第一靶命中后剩余靶保持并开 1 s 第二靶窗口，
+   第二靶命中或 1 s 到期后立即下一组；第 5 组仍保留 1 s 窗口（10 命中 / 9 命中两条路径、增益表不变）；
+   20 s 全局窗口从进入 activating 起算。
+4. **精确 Rust 灯图**（`ApplyVisuals`）：高亮 = `target_active+arrows`；小符命中臂 = `target_activated+legging_1/2/3`；
+   大符命中臂 = **仅 `legging_1`**（`target_activated` 不亮、靶盘暗）；完成 = `target_completed+padding+legging_1/2/3`+进度；
+   R 在 activating/activated 通电；大符重亮已命中臂 = 高亮优先（只显示待打靶图案+箭头，不亮历史 `legging_1`）。
+5. **宽容错靶默认**：`rune_wrong_hit_fails` 默认 `false`（`config_fields.def` + `sim.yaml`，原默认 `true`）；
+   错靶/重复命中 → `wrong_blade`、`rejected++`、`last_outcome=wrong_blade`、无状态/视觉变化、不失败；
+   `Strict rules=true` 仍严格失败。UI 读显 `ShortOutcome`：宽容 `wrong_blade` → `ignored hit`，严格失败 → `wrong target`；
+   状态行去掉黑屏 `*`、Det 行去掉闪光臂（`viewer_hooks.cpp`，ui-ros task-7）。
+6. **测试/探针/脚本**：`rune_tests.cpp` 重写（含 `TestForgivingWrongHits`、严格失败、9/10 命中、即时切组、重亮、真实弹丸错靶忽略+下一发接受）；
+   `render_probe.cpp` 重写为 25 帧（无黑屏/闪光帧，含小符同帧命中、大符 V 框 only、即时下一组、宽容重复/错靶、严格失败）；
+   `ros_rune_check.py`/`run_ros_case.sh` 增 `strict` 模式，`small` 改宽容（重复/错靶忽略后仍完成 5 命中）。
+7. **Rust vs 2027 保留差异**（RUNE_GUIDE §8.2/§8.3）：Rust Large 每条臂只激活一次（≤5 命中完成）、20 s 每轮重置、
+   `accurate=true` 错靶计入命中统计；本实现保留 2027 五组双靶/最多 10 命中、20 s 全局从进入 activating 起算、错靶只进 rejected。
+8. **复验**（verify）：ctest 6/6；`run_rune_render_test.py` 25 帧全过；`run_render_test.py` 全过；ROS big/small/strict/disabled 全过；
+   viewer 实测手动打符命中帧（小符命中臂+下一靶同帧）与重复命中忽略帧（`Last: ignored hit`，仍 Activating）见 RUNE_GUIDE §9.1/§9.2。
 
 ## 8. 已知简化与后续可做
 

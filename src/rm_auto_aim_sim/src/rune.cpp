@@ -64,8 +64,7 @@ RuneTarget::RuneTarget(const Config& config, mjModel* model) : model_(model) {
   state_ = RuneState::kInactive;
   state_start_ = 0.0;
   inactive_deadline_ = settings_.auto_start ? settings_.inactive_delay : kInf;
-  target_deadline_ = secondary_deadline_ = global_deadline_ = blackout_deadline_ = hold_deadline_ =
-      kInf;
+  target_deadline_ = secondary_deadline_ = global_deadline_ = hold_deadline_ = kInf;
   UpdateAngularState();
   ApplyLampMaterials();
 }
@@ -193,7 +192,6 @@ void RuneTarget::UpdateBenefit() {
 void RuneTarget::ChooseGroup() {
   targets_.fill(-1);
   secondary_ = false;
-  pending_ = Pending::kNone;
   secondary_deadline_ = kInf;
   if (!settings_.big) {
     std::vector<int> candidates;
@@ -213,22 +211,12 @@ void RuneTarget::ChooseGroup() {
   target_deadline_ = clock_ + kPrimaryWindow;
 }
 
-void RuneTarget::StartBlackout() {
-  targets_.fill(-1);
-  secondary_ = false;
-  secondary_deadline_ = kInf;
-  target_deadline_ = kInf;
-  pending_ = Pending::kBlackout;
-  blackout_deadline_ = clock_ + kBlackout;
-}
-
 void RuneTarget::EnterInactive() {
   state_ = RuneState::kInactive;
   state_start_ = clock_;
   targets_.fill(-1);
   secondary_ = false;
-  pending_ = Pending::kNone;
-  target_deadline_ = secondary_deadline_ = global_deadline_ = blackout_deadline_ = kInf;
+  target_deadline_ = secondary_deadline_ = global_deadline_ = kInf;
   progress_ = 0;
   hits_ = 0;
   rings_.clear();
@@ -236,8 +224,6 @@ void RuneTarget::EnterInactive() {
   average_ring_ = 0.0;
   gain_duration_ = 0.0;
   attack_percent_ = defense_percent_ = cooling_multiplier_ = experience_ = 0;
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   inactive_deadline_ = settings_.auto_start ? clock_ + settings_.inactive_delay : kInf;
 }
 
@@ -249,13 +235,9 @@ void RuneTarget::EnterActivating() {
   rings_.clear();
   arm_hits_.fill(0);
   secondary_ = false;
-  pending_ = Pending::kNone;
   targets_.fill(-1);
-  blackout_deadline_ = kInf;
   secondary_deadline_ = kInf;
   target_deadline_ = kInf;
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   last_outcome_.clear();
   gain_duration_ = 0.0;
   attack_percent_ = defense_percent_ = cooling_multiplier_ = experience_ = 0;
@@ -276,16 +258,13 @@ void RuneTarget::EnterActivated() {
   state_start_ = clock_;
   targets_.fill(-1);
   secondary_ = false;
-  pending_ = Pending::kNone;
-  target_deadline_ = secondary_deadline_ = global_deadline_ = blackout_deadline_ = kInf;
+  target_deadline_ = secondary_deadline_ = global_deadline_ = kInf;
   ++total_activations_;
   if (settings_.big) ++activation_count_;
   UpdateBenefit();
   const double hold = settings_.activated_hold > 0 ? settings_.activated_hold : gain_duration_;
   hold_deadline_ = clock_ + hold;
   last_outcome_ = "activated";
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   UpdateDetectionSettings();
   ApplyVisuals();
 }
@@ -295,8 +274,7 @@ void RuneTarget::EnterFailed(const char* reason) {
   state_start_ = clock_;
   targets_.fill(-1);
   secondary_ = false;
-  pending_ = Pending::kNone;
-  target_deadline_ = secondary_deadline_ = global_deadline_ = blackout_deadline_ = kInf;
+  target_deadline_ = secondary_deadline_ = global_deadline_ = kInf;
   progress_ = 0;
   hits_ = 0;
   rings_.clear();
@@ -305,8 +283,6 @@ void RuneTarget::EnterFailed(const char* reason) {
   gain_duration_ = 0.0;
   attack_percent_ = defense_percent_ = cooling_multiplier_ = experience_ = 0;
   last_outcome_ = reason ? reason : "failed";
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   hold_deadline_ = clock_ + settings_.failed_hold;
   ApplyVisuals();
 }
@@ -316,9 +292,7 @@ void RuneTarget::ResetRun() {
   state_start_ = clock_;
   targets_.fill(-1);
   secondary_ = false;
-  pending_ = Pending::kNone;
-  target_deadline_ = secondary_deadline_ = global_deadline_ = blackout_deadline_ = hold_deadline_ =
-      kInf;
+  target_deadline_ = secondary_deadline_ = global_deadline_ = hold_deadline_ = kInf;
   progress_ = 0;
   hits_ = 0;
   rings_.clear();
@@ -327,8 +301,6 @@ void RuneTarget::ResetRun() {
   gain_duration_ = 0.0;
   attack_percent_ = defense_percent_ = cooling_multiplier_ = experience_ = 0;
   last_outcome_.clear();
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   inactive_deadline_ = settings_.auto_start ? clock_ + settings_.inactive_delay : kInf;
 }
 
@@ -341,20 +313,16 @@ void RuneTarget::Advance(double dt, mjData* data) {
   } else if (state_ == RuneState::kActivating) {
     if (clock_ >= global_deadline_ - kEps) {
       EnterFailed("global_timeout");
-    } else if (pending_ == Pending::kBlackout) {
-      if (clock_ >= blackout_deadline_ - kEps) {
-        pending_ = Pending::kNone;
-        blackout_deadline_ = kInf;
-        ChooseGroup();
-      }
     } else if (secondary_) {
       if (clock_ >= secondary_deadline_ - kEps) {
+        // Rust: the 1 s secondary window expiring selects the next group immediately
+        // (no dark gap); it is not a failure.
         secondary_ = false;
         secondary_deadline_ = kInf;
         if (progress_ >= 5) {
           EnterActivated();
         } else {
-          StartBlackout();
+          ChooseGroup();
         }
       }
     } else if (targets_[0] >= 0 && clock_ >= target_deadline_ - kEps) {
@@ -398,7 +366,7 @@ void RuneTarget::WritePose(mjData* data) const {
   data->qvel[dof_] = angular_speed_;
 }
 
-void RuneTarget::SetMaterial(int material, bool visible, bool glow, double whiteness_boost) {
+void RuneTarget::SetMaterial(int material, bool visible, bool glow) {
   if (material < 0) return;
   float* rgba = model_->mat_rgba + 4 * material;
   if (!visible) {
@@ -420,7 +388,7 @@ void RuneTarget::SetMaterial(int material, bool visible, bool glow, double white
   const double red[3] = {1.0, 0.03, 0.02};
   const double blue[3] = {0.02, 0.12, 1.0};
   const double* base = settings_.color == 0 ? red : blue;
-  const double whiteness = std::clamp(settings_.light_whiteness + whiteness_boost, 0.0, 1.0);
+  const double whiteness = std::clamp(settings_.light_whiteness, 0.0, 1.0);
   for (int axis = 0; axis < 3; ++axis)
     rgba[axis] = static_cast<float>(base[axis] + (1.0 - base[axis]) * whiteness);
   rgba[3] = 1.0f;
@@ -428,12 +396,11 @@ void RuneTarget::SetMaterial(int material, bool visible, bool glow, double white
 }
 
 void RuneTarget::ApplyVisuals() {
-  const bool flashing = enabled_ && flash_arm_ >= 0 && clock_ < flash_until_;
-  if (!flashing && flash_arm_ >= 0 && clock_ >= flash_until_) flash_arm_ = -1;
   const bool activating = state_ == RuneState::kActivating;
-  const bool blackout = activating && pending_ == Pending::kBlackout;
   const bool activated = state_ == RuneState::kActivated;
   const bool rune_lit = enabled_ && (activating || activated);
+  // 2027 big rune: the centre progress lights advance when the next group starts; while
+  // the 1 s secondary window is open the display keeps the previous group count.
   const int display_progress =
       settings_.big && secondary_ ? std::max(0, progress_ - 1) : progress_;
 
@@ -442,42 +409,34 @@ void RuneTarget::ApplyVisuals() {
 
   for (int i = 0; i < kArmCount; ++i) {
     const auto& v = visuals_[i];
-    // Highlighted (pending) arms are dark during the 200 ms gap before a new group; hit
-    // arms keep their "activated" lights through the gap so a hit is acknowledged at
-    // once (Rust hit feedback). A previously hit arm that is highlighted again shows the
-    // pending pattern + arrows instead of its history lights (Rust/Godot re-highlight).
-    const bool highlighted = activating && !blackout && (targets_[0] == i || targets_[1] == i);
+    // Lamp mapping of the Rust simulator (power_rune.rs RuneVisual::apply +
+    // visibility.rs plus the 2027 rules):
+    //   highlighted : target_active + arrows               (all other lights off)
+    //   small hit   : target_activated + legging_1/2/3     (outer ring + all arm lights on)
+    //   big hit     : legging_1 only                       (target disc goes dark; no outer ring)
+    //   completed   : target_completed + padding + legging_1/2/3 (+ all progress bars)
+    // A previously hit arm that is highlighted again in a later big group shows the
+    // pending pattern + arrows instead of its history lights (the highlight wins).
+    // There is no hit flash: the state change itself is the feedback (Rust has none).
+    const bool highlighted = activating && (targets_[0] == i || targets_[1] == i);
     const bool hit = arm_hits_[i] > 0;
-    const bool flash = flashing && flash_arm_ == i;
-    const double boost = flash ? 0.60 : 0.0;
-    bool show_active = highlighted;
-    bool show_activated = false;
-    if (activating) {
-      if (!settings_.big) {
-        // 2027 small rune: the hit arm keeps the outer ring, V frame and all arm lights.
-        show_activated = hit;
-      } else {
-        // 2027 big rune: the hit arm's target goes dark; a short outer-ring flash marks
-        // the hit, then the arm lights (V frame + progress bar) carry the feedback.
-        show_activated = flash;
-      }
-    }
+    const bool show_active = highlighted;
+    const bool show_activated = activating && !settings_.big && hit && !highlighted;
     const bool show_completed = activated;
     const bool show_padding = activated;
     const bool show_leg1 = activated || (activating && hit && !highlighted);
     const bool show_leg2 = activated || (activating && !settings_.big && hit && !highlighted);
     const bool show_leg3 = show_leg2;
     const bool show_arrows = highlighted;
-    const bool show_progress_any =
-        activating && !blackout && settings_.big && !highlighted;
+    const bool show_progress_any = activating && settings_.big && !highlighted;
 
-    SetMaterial(v.target_active, enabled_ && show_active, true, boost);
-    SetMaterial(v.target_activated, enabled_ && show_activated, true, boost);
-    SetMaterial(v.target_completed, enabled_ && show_completed, true, boost);
+    SetMaterial(v.target_active, enabled_ && show_active, true);
+    SetMaterial(v.target_activated, enabled_ && show_activated, true);
+    SetMaterial(v.target_completed, enabled_ && show_completed, true);
     SetMaterial(v.padding, enabled_ && show_padding, true);
-    SetMaterial(v.legging_1, enabled_ && show_leg1, true, boost);
-    SetMaterial(v.legging_2, enabled_ && show_leg2, true, boost);
-    SetMaterial(v.legging_3, enabled_ && show_leg3, true, boost);
+    SetMaterial(v.legging_1, enabled_ && show_leg1, true);
+    SetMaterial(v.legging_2, enabled_ && show_leg2, true);
+    SetMaterial(v.legging_3, enabled_ && show_leg3, true);
     SetMaterial(v.arrows, enabled_ && show_arrows, true);
     for (int k = 0; k < 5; ++k) {
       const bool show = activated || (show_progress_any && k < display_progress);
@@ -572,11 +531,9 @@ void RuneTarget::Reset(mjData* data) {
   clock_ = 0.0;
   state_start_ = 0.0;
   state_ = RuneState::kInactive;
-  pending_ = Pending::kNone;
   targets_.fill(-1);
   secondary_ = false;
-  target_deadline_ = secondary_deadline_ = global_deadline_ = blackout_deadline_ = hold_deadline_ =
-      kInf;
+  target_deadline_ = secondary_deadline_ = global_deadline_ = hold_deadline_ = kInf;
   progress_ = 0;
   hits_ = 0;
   rings_.clear();
@@ -585,8 +542,6 @@ void RuneTarget::Reset(mjData* data) {
   gain_duration_ = 0.0;
   attack_percent_ = defense_percent_ = cooling_multiplier_ = experience_ = 0;
   last_outcome_.clear();
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   inactive_deadline_ = settings_.auto_start ? settings_.inactive_delay : kInf;
   ResetStatistics();
   UpdateAngularState();
@@ -612,8 +567,6 @@ void RuneTarget::SetEnabled(bool enabled, mjData* data) {
 void RuneTarget::Trigger(mjData* data) {
   if (!enabled_) return;
   data_ = data;
-  flash_arm_ = -1;
-  flash_until_ = 0.0;
   EnterActivating();
   Apply(data);
   mj_forward(model_, data);
@@ -692,17 +645,18 @@ void RuneTarget::HandleContact(HitEvent& event, mjData* data) {
                                              : "failed_state");
     return;
   }
-  if (pending_ == Pending::kBlackout) {
-    reject("wrong_blade");
-    last_outcome_ = "wrong_blade";
-    if (settings_.wrong_hit_fails) EnterFailed("wrong_blade");
-    return;
-  }
   const bool highlighted = targets_[0] == arm || targets_[1] == arm;
   if (!highlighted) {
+    // Rust FUNNY=true: hitting a non-highlighted or already-hit arm is ignored (no state
+    // change, no failure; only rejected-hit statistics). "Strict rules"
+    // (rune_wrong_hit_fails) restores the literal 2027 rule where hitting a
+    // non-highlighted module fails the activation.
     reject("wrong_blade");
     last_outcome_ = "wrong_blade";
-    if (settings_.wrong_hit_fails) EnterFailed("wrong_blade");
+    if (settings_.wrong_hit_fails)
+      EnterFailed("wrong_blade");
+    else
+      ApplyVisuals();
     return;
   }
 
@@ -721,8 +675,6 @@ void RuneTarget::HandleContact(HitEvent& event, mjData* data) {
     average_ring_ = static_cast<double>(total) / static_cast<double>(rings_.size());
   }
   ++arm_hits_[arm];
-  flash_arm_ = arm;
-  flash_until_ = clock_ + kHitFlash;
 
   if (!settings_.big) {
     for (int& target : targets_)
@@ -732,13 +684,15 @@ void RuneTarget::HandleContact(HitEvent& event, mjData* data) {
       event.rune_outcome = "activated";
       EnterActivated();
     } else {
+      // Rust: immediately highlight the next un-hit arm in the same instant; the hit arm
+      // keeps its activated lights. No dark gap and no hit flash.
       event.rune_outcome = "accepted";
       last_outcome_ = "accepted";
-      StartBlackout();
+      ChooseGroup();
     }
   } else if (!secondary_) {
-    // First hit of a big-rune group: the group counts as activated, the remaining
-    // highlighted arm stays lit with its arrow flow during the 1 s secondary window.
+    // First hit of a big group: the group counts as activated and the remaining
+    // highlighted arm keeps its pattern + arrows during the 1 s secondary window.
     for (int& target : targets_)
       if (target == arm) target = -1;
     ++progress_;
@@ -748,6 +702,7 @@ void RuneTarget::HandleContact(HitEvent& event, mjData* data) {
     event.rune_outcome = "accepted";
     last_outcome_ = "accepted";
   } else {
+    // Second hit: this group is done; the next group (or activation) follows immediately.
     for (int& target : targets_)
       if (target == arm) target = -1;
     secondary_ = false;
@@ -758,7 +713,7 @@ void RuneTarget::HandleContact(HitEvent& event, mjData* data) {
     } else {
       event.rune_outcome = "accepted";
       last_outcome_ = "accepted";
-      StartBlackout();
+      ChooseGroup();
     }
   }
   ApplyVisuals();
@@ -792,10 +747,10 @@ RuneSnapshot RuneTarget::Snapshot(const mjData* data) const {
   snapshot.detection_radius = DetectionRadius();
   if (state_ == RuneState::kActivating) {
     snapshot.global_remaining = std::max(0.0, global_deadline_ - clock_);
-    if (pending_ == Pending::kNone && !secondary_ && targets_[0] >= 0)
+    if (!secondary_ && targets_[0] >= 0)
       snapshot.target_remaining = std::max(0.0, target_deadline_ - clock_);
     if (secondary_) snapshot.secondary_remaining = std::max(0.0, secondary_deadline_ - clock_);
-    snapshot.blackout = pending_ == Pending::kBlackout;
+    snapshot.blackout = false;  // Rust-style immediate group switch: no dark gap
   }
   snapshot.activation_count = activation_count_;
   snapshot.total_activations = total_activations_;
@@ -805,7 +760,7 @@ RuneSnapshot RuneTarget::Snapshot(const mjData* data) const {
   snapshot.cooling_multiplier = cooling_multiplier_;
   snapshot.experience = experience_;
   snapshot.last_outcome = last_outcome_;
-  snapshot.flash_arm = enabled_ && flash_arm_ >= 0 && clock_ < flash_until_ ? flash_arm_ : -1;
+  snapshot.flash_arm = -1;  // legacy field: Rust hit feedback has no flash
   snapshot.contacts = contacts_;
   snapshot.accepted_hits = accepted_hits_;
   snapshot.plate_hits = plate_hits_;

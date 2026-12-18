@@ -43,7 +43,7 @@ struct RuneSnapshot {
   double target_remaining = 0.0;       // primary 2.5 s window remaining [s]
   double secondary_remaining = 0.0;    // big 1.0 s second-target window remaining [s]
   double global_remaining = 0.0;       // 20 s activation window remaining [s]
-  bool blackout = false;               // 200 ms dark gap between groups
+  bool blackout = false;               // legacy: always false (Rust-style immediate switch, no gap)
   int activation_count = 0;            // cumulative big-rune activations (for detection shrink)
   int total_activations = 0;           // cumulative successful activations (small + big)
   double gain_duration = 0.0;          // rule gain duration [s]
@@ -52,7 +52,7 @@ struct RuneSnapshot {
   int cooling_multiplier = 0;          // 0 = none
   int experience = 0;
   std::string last_outcome;            // activated / target_timeout / global_timeout / wrong_blade / ...
-  int flash_arm = -1;                  // arm currently flashing after an accepted hit
+  int flash_arm = -1;                  // legacy: always -1 (Rust hit feedback has no flash)
   // Rune-only hit statistics for the current statistics epoch.
   std::uint64_t contacts = 0;          // front-side contacts with a rune target hitbox
   std::uint64_t accepted_hits = 0;     // contacts accepted by the rune state machine
