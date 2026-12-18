@@ -17,7 +17,11 @@
 
     Visual driving (RuneTarget): every toggleable geom owns a unique material -> hidden is
     mat_rgba alpha 0 + mat_emission 0; visible is team colour (blended towards white by
-    rune_light_whiteness), alpha 1, emission 1. Always-visible dark parts share rune_dark.
+    rune_light_whiteness), alpha 1, emission 1. Always-visible dark parts use rune_dark
+    (pedestal/frame) and rune_dark_plate (unlit target plates, R plaque). Both carry a
+    lifted grey albedo + emission 0.40 (still below the HDR shader's 0.5 lamp threshold) so
+    the mechanism stays readable against the black sky when the viewer is in Gimbal view
+    with lighting_brightness 0.285; R unpowered gets a similar lift from RuneTarget.
     Toggle geoms default to hidden and R unpowered visible => raw load shows Inactive.
     The 5 progress segment boxes cover the LEGGING_1 solid bar (hub -> target order) and sit
     at arm-local z 0.012..0.015, in front of the V frame / solid bar / chevrons.
@@ -40,7 +44,9 @@
     <mesh name="rune_r_unpowered" file="rune_mesh/r_unpowered.obj"/>  <!-- R_UNPOWERED glyph (mat0) -->
 
     <!-- always-visible dark material (pedestal, rotor frame, disabled plates, R plaque) -->
-    <material name="rune_dark" rgba="0.035 0.035 0.04 1" specular="0.3"/>
+    <material name="rune_dark" rgba="0.24 0.24 0.27 1" emission="0.40" specular="0.3"/>
+    <!-- dark target discs / R plaque: slightly lighter so the rune reads in the dark-sky viewer -->
+    <material name="rune_dark_plate" rgba="0.32 0.32 0.36 1" emission="0.40" specular="0.3"/>
     <!-- toggleable materials (unique per toggle geom; default hidden except R unpowered) -->
     <material name="rune_mat_r_powered" rgba="0 0 0 0" emission="0" specular="0"/>
     <material name="rune_mat_r_unpowered" rgba="0.05 0.05 0.05 1" emission="0" specular="0"/>
@@ -119,7 +125,7 @@
       </body>
       <!-- fixed hub: R centre mark at local z ~ +0.17, does not spin with the rotor -->
       <body name="rune_hub">
-        <geom name="rune_r_padding" type="mesh" mesh="rune_r_padding" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_r_padding" type="mesh" mesh="rune_r_padding" material="rune_dark_plate" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_r_powered" type="mesh" mesh="rune_r_powered" material="rune_mat_r_powered" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_r_unpowered" type="mesh" mesh="rune_r_unpowered" material="rune_mat_r_unpowered" contype="0" conaffinity="0" group="2"/>
       </body>
@@ -133,7 +139,7 @@
       <body name="rune_arm_0" pos="0.700000000 0.000000000 0" quat="1 0 0 0">
         <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
         <!-- always-visible dark target plate -->
-        <geom name="rune_t0_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t0_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark_plate" contype="0" conaffinity="0" group="2"/>
         <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
         <geom name="rune_t0_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t0_active" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_t0_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t0_activated" contype="0" conaffinity="0" group="2"/>
@@ -156,7 +162,7 @@
       <body name="rune_arm_1" pos="0.216311896 0.665739561 0" quat="0.809016994375 0 0 0.587785252292">
         <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
         <!-- always-visible dark target plate -->
-        <geom name="rune_t1_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t1_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark_plate" contype="0" conaffinity="0" group="2"/>
         <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
         <geom name="rune_t1_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t1_active" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_t1_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t1_activated" contype="0" conaffinity="0" group="2"/>
@@ -179,7 +185,7 @@
       <body name="rune_arm_2" pos="-0.566311896 0.411449677 0" quat="0.309016994375 0 0 0.951056516295">
         <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
         <!-- always-visible dark target plate -->
-        <geom name="rune_t2_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t2_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark_plate" contype="0" conaffinity="0" group="2"/>
         <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
         <geom name="rune_t2_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t2_active" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_t2_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t2_activated" contype="0" conaffinity="0" group="2"/>
@@ -202,7 +208,7 @@
       <body name="rune_arm_3" pos="-0.566311896 -0.411449677 0" quat="-0.309016994375 0 0 0.951056516295">
         <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
         <!-- always-visible dark target plate -->
-        <geom name="rune_t3_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t3_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark_plate" contype="0" conaffinity="0" group="2"/>
         <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
         <geom name="rune_t3_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t3_active" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_t3_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t3_activated" contype="0" conaffinity="0" group="2"/>
@@ -225,7 +231,7 @@
       <body name="rune_arm_4" pos="0.216311896 -0.665739561 0" quat="-0.809016994375 0 0 0.587785252292">
         <inertial pos="0 0 0" mass="0.02" diaginertia="0.0005 0.0005 0.0005"/>
         <!-- always-visible dark target plate -->
-        <geom name="rune_t4_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark" contype="0" conaffinity="0" group="2"/>
+        <geom name="rune_t4_target_disabled" type="mesh" mesh="rune_target_disabled" material="rune_dark_plate" contype="0" conaffinity="0" group="2"/>
         <!-- toggleable glow overlays (target states, arm board, arm lights, arrows) -->
         <geom name="rune_t4_target_active" type="mesh" mesh="rune_target_active" material="rune_mat_t4_active" contype="0" conaffinity="0" group="2"/>
         <geom name="rune_t4_target_activated" type="mesh" mesh="rune_target_activated" material="rune_mat_t4_activated" contype="0" conaffinity="0" group="2"/>

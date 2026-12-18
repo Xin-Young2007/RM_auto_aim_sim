@@ -24,10 +24,12 @@ int mode_ui = 0, view_ui = 0, direction_ui = 0, plots_ui = 1;
 // Right-hand menu layout. The mjuiDef definition[] table in AddViewerMenu is the single
 // source of truth; every section/item access in this file goes through these constants so
 // inserting an item cannot silently shift another panel's handler.
-// Section order: 0 AUTO AIM LAB, 1 ARMOR (4 PLATES), 2 OUTPOST (3 PLATES),
-// 3 POWER RUNE (5 ARMS), 4 CAMERA / LIGHT, 5 HIT STATISTICS, 6 PERFORMANCE.
-constexpr int kControlSection = 0, kTargetSection = 1, kOutpostSection = 2,
-              kRuneSection = 3, kCameraSection = 4, kStatsSection = 5,
+// Section order: 0 AUTO AIM LAB, 1 POWER RUNE (5 ARMS), 2 ARMOR (4 PLATES),
+// 3 OUTPOST (3 PLATES), 4 CAMERA / LIGHT, 5 HIT STATISTICS, 6 PERFORMANCE.
+// POWER RUNE sits directly below AUTO AIM LAB so its controls are visible at launch in
+// Gimbal view (the rune is the default scene subject; ARMOR/OUTPOST follow below).
+constexpr int kControlSection = 0, kRuneSection = 1, kTargetSection = 2,
+              kOutpostSection = 3, kCameraSection = 4, kStatsSection = 5,
               kPerformanceSection = 6;
 int control_section = -1, target_section = -1, outpost_section = -1, rune_section = -1;
 int camera_section = -1, stats_section = -1, performance_section = -1;
@@ -48,18 +50,22 @@ constexpr int kOutpostHeadingItem = 11;
 constexpr int kOutpostEnabledItem = 13;
 // POWER RUNE (5 ARMS)
 constexpr int kRuneCenterItem = 0;
-constexpr int kRuneHeadingItem = 1;
-constexpr int kRuneSizeItem = 2;
-constexpr int kRuneColorItem = 3;
-constexpr int kRuneDirectionItem = 4;
-constexpr int kRuneLedItem = 5;
-constexpr int kRuneAutoStartItem = 6;
-constexpr int kRuneStrictItem = 7;
+constexpr int kRuneDistanceItem = 1;
+constexpr int kRuneLateralItem = 2;
+constexpr int kRuneHeightItem = 3;
+constexpr int kRuneHeadingItem = 4;
+constexpr int kRuneSizeItem = 5;
+constexpr int kRuneColorItem = 6;
+constexpr int kRuneDirectionItem = 7;
 constexpr int kRuneRestartItem = 8;
 constexpr int kRuneResetItem = 9;
-constexpr int kRuneStateItem = 10;
-constexpr int kRuneGeometryItem = 11;
-constexpr int kRuneEnabledItem = 12;
+constexpr int kRuneAimItem = 10;
+constexpr int kRuneLedItem = 11;
+constexpr int kRuneAutoStartItem = 12;
+constexpr int kRuneStrictItem = 13;
+constexpr int kRuneStateItem = 14;
+constexpr int kRuneGeometryItem = 15;
+constexpr int kRuneEnabledItem = 16;
 // CAMERA / LIGHT
 constexpr int kCameraApplyIntrinsicsItem = 2;
 constexpr int kCameraSceneLightItem = 3;
@@ -95,9 +101,12 @@ RuneSettings rune_ui;
 // Runtime module switches (the "Enabled" checkbox at the bottom of each target panel).
 int target_enabled_ui = 1, outpost_enabled_ui = 0, rune_enabled_ui = 0;
 // POWER RUNE widgets that translate to RuneSettings fields (center/color/whiteness bind
-// directly). Direction is explicit: 0 = CW (-1), 1 = CCW (+1), never "random".
+// directly). Direction is explicit: 0 = CW (-1), 1 = CCW (+1), never "random". The position
+// sliders are relative to the gimbal base: distance = center.x - base.x, lateral =
+// center.y - base.y, height = center.z (absolute world height, matching Height [m]).
 int rune_size_ui = 0, rune_direction_ui = 0, rune_auto_start_ui = 1, rune_strict_ui = 1;
 double rune_heading_ui = 0;
+double rune_distance_ui = 4.0, rune_lateral_ui = 0.0, rune_height_ui = 2.6;
 int outpost_direction_ui = 0, yaw_continuous_ui = 1;
 double outpost_speed_ui = 0, outpost_diameter_ui = .55, outpost_plane_ui = 75;
 double armor_tilt_ui = 15;
@@ -252,6 +261,18 @@ RuneSettings RuneSettingsFromUi() {
   return settings;
 }
 
+// Position sliders are relative to the gimbal base so the rune can be pulled into the camera
+// view: distance = center.x - base.x, lateral = center.y - base.y, height = center.z (world
+// height). Moving the base with WASD does not drag the rune; the sliders resync from
+// center - base on the next rune edit, Reset or viewer reset. Clamping only affects display.
+void SyncRunePositionFromCenter() {
+  const std::array<double, 3> base =
+      engine ? engine->State().base.position : std::array<double, 3>{-5.0, 0.0, 0.65};
+  rune_distance_ui = std::clamp(rune_ui.center[0] - base[0], 1.0, 10.0);
+  rune_lateral_ui = std::clamp(rune_ui.center[1] - base[1], -6.0, 6.0);
+  rune_height_ui = std::clamp(rune_ui.center[2], 0.3, 4.5);
+}
+
 // Mirror the live RuneSettings (possibly normalized by Configure/Reset) back into the
 // widgets. Called after every rune edit and after a viewer reset / history rewind.
 void SyncRuneUiFromSettings() {
@@ -261,6 +282,7 @@ void SyncRuneUiFromSettings() {
   rune_direction_ui = rune_ui.direction > 0 ? 1 : 0;
   rune_auto_start_ui = rune_ui.auto_start ? 1 : 0;
   rune_strict_ui = rune_ui.wrong_hit_fails ? 1 : 0;
+  SyncRunePositionFromCenter();
 }
 
 const char* RuneStateLabel(RuneState state) {
@@ -448,6 +470,26 @@ void AddViewerMenu(mujoco::Simulate* sim) {
       {mjITEM_STATIC, "Angles [rad]", 1, nullptr, "Pitch 0.000\nYaw 0.000"},
       {mjITEM_STATIC, "Keys", 1, nullptr, "WASD move / QE up\nArrows / RMB aim\nF view / LMB fire"},
       {mjITEM_CHECKINT, "Continuous yaw", 1, &yaw_continuous_ui},
+      {mjITEM_SECTION, "POWER RUNE (5 ARMS)", 1},
+      {mjITEM_EDITNUM, "Center XYZ [m]", 1, rune_ui.center.data(), "3"},
+      {mjITEM_SLIDERNUM, "Distance [m]", 1, &rune_distance_ui, "1.0 10.0"},
+      {mjITEM_SLIDERNUM, "Lateral [m]", 1, &rune_lateral_ui, "-6.0 6.0"},
+      {mjITEM_SLIDERNUM, "Height [m]", 1, &rune_height_ui, "0.3 4.5"},
+      {mjITEM_SLIDERNUM, "Heading [rad]", 1, &rune_heading_ui, "-3.14159 3.14159"},
+      {mjITEM_SELECT, "Size", 1, &rune_size_ui, "Small\nBig"},
+      {mjITEM_SELECT, "Color", 1, &rune_ui.color, "Red\nBlue"},
+      {mjITEM_SELECT, "Direction", 1, &rune_direction_ui, "CW\nCCW"},
+      {mjITEM_BUTTON, "Restart run", 1},
+      {mjITEM_BUTTON, "Reset rune", 1},
+      {mjITEM_BUTTON, "Aim at rune", 1},
+      {mjITEM_SLIDERNUM, "LED white mix", 1, &rune_ui.light_whiteness, "0 1"},
+      {mjITEM_CHECKINT, "Auto start", 1, &rune_auto_start_ui},
+      {mjITEM_CHECKINT, "Strict rules", 1, &rune_strict_ui},
+      {mjITEM_STATIC, "State", 1, nullptr,
+       "State: -\nProg 0/5 hits 0\nRings -\nAvg - spd +0.00\nTargets A- B-\nWin -  Sec -\n"
+       "Global -\nDet 0.150m Fl -\nCount 0/2  runs 0\nLast: -"},
+      {mjITEM_STATIC, "Geometry", 1, nullptr, "5 arms / 72 deg\nR 0.70 m, target 308\nRMUC 2027 rules"},
+      {mjITEM_CHECKINT, "Enabled", 1, &rune_enabled_ui},
       {mjITEM_SECTION, "ARMOR (4 PLATES)", 1},
       {mjITEM_EDITNUM, "Center XYZ [m]", 1, target_ui.center.data(), "3"},
       {mjITEM_SLIDERNUM, "r1 [m]", 1, &target_ui.r1, "0.08 5"},
@@ -478,22 +520,6 @@ void AddViewerMenu(mujoco::Simulate* sim) {
       {mjITEM_EDITNUM, "Heading [rad]", 1, &outpost_ui.angle, "1"},
       {mjITEM_STATIC, "Geometry", 1, nullptr, "120 deg spacing\nPlate centre heights\nNormal faces out/down"},
       {mjITEM_CHECKINT, "Enabled", 1, &outpost_enabled_ui},
-      {mjITEM_SECTION, "POWER RUNE (5 ARMS)", 1},
-      {mjITEM_EDITNUM, "Center XYZ [m]", 1, rune_ui.center.data(), "3"},
-      {mjITEM_SLIDERNUM, "Heading [rad]", 1, &rune_heading_ui, "-3.14159 3.14159"},
-      {mjITEM_SELECT, "Size", 1, &rune_size_ui, "Small\nBig"},
-      {mjITEM_SELECT, "Color", 1, &rune_ui.color, "Red\nBlue"},
-      {mjITEM_SELECT, "Direction", 1, &rune_direction_ui, "CW\nCCW"},
-      {mjITEM_SLIDERNUM, "LED white mix", 1, &rune_ui.light_whiteness, "0 1"},
-      {mjITEM_CHECKINT, "Auto start", 1, &rune_auto_start_ui},
-      {mjITEM_CHECKINT, "Strict rules", 1, &rune_strict_ui},
-      {mjITEM_BUTTON, "Restart run", 1},
-      {mjITEM_BUTTON, "Reset rune", 1},
-      {mjITEM_STATIC, "State", 1, nullptr,
-       "State: -\nProg 0/5 hits 0\nRings -\nAvg - spd +0.00\nTargets A- B-\nWin -  Sec -\n"
-       "Global -\nDet 0.150m Fl -\nCount 0/2  runs 0\nLast: -"},
-      {mjITEM_STATIC, "Geometry", 1, nullptr, "5 arms / 72 deg\nR 0.70 m, target 308\nRMUC 2027 rules"},
-      {mjITEM_CHECKINT, "Enabled", 1, &rune_enabled_ui},
       {mjITEM_SECTION, "CAMERA / LIGHT", 0},
       {mjITEM_EDITNUM, "fx / fy [px]", 1, &camera_ui.fx, "2 1 100000 1 100000"},
       {mjITEM_EDITNUM, "cx / cy [px]", 1, &camera_ui.cx, "2"},
@@ -590,8 +616,21 @@ bool HandleViewerMenu(mujoco::Simulate* sim, const mjuiItem* item) {
         engine->Rune()->Reset(engine->Data());
         SyncRuneUiFromSettings();
         rune_enabled_ui = engine->Rune()->Enabled() ? 1 : 0;
+      } else if (item->itemid == kRuneAimItem) {
+        // Gimbal-only convenience: aim the camera/barrel at the rune centre. Does not change
+        // rune state, mode or fire; the next fresh AUTO-mode ROS angle command overrides it.
+        engine->AimGimbalAt(engine->Rune()->Settings().center);
       } else {
-        // Center/heading/size/color/direction/LED mix/auto-start/strict-rules edits:
+        // Position sliders are offsets from the current gimbal base; Center XYZ edits the
+        // world centre directly. Both feed Configure, then Sync recomputes the sliders from
+        // center - base (sliders also refresh if the base was moved with WASD).
+        if (item->itemid == kRuneDistanceItem || item->itemid == kRuneLateralItem ||
+            item->itemid == kRuneHeightItem) {
+          const auto base = engine->State().base.position;
+          rune_ui.center = {base[0] + rune_distance_ui, base[1] + rune_lateral_ui,
+                            rune_height_ui};
+        }
+        // Center/position/heading/size/color/direction/LED mix/auto-start/strict-rules edits:
         // Configure validates, applies pose/colour live and restarts on a size change.
         engine->Rune()->Configure(RuneSettingsFromUi(), engine->Data());
         SyncRuneUiFromSettings();

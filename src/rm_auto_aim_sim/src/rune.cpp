@@ -408,9 +408,11 @@ void RuneTarget::SetMaterial(int material, bool visible, bool glow, double white
     return;
   }
   if (!glow) {
-    rgba[0] = rgba[1] = rgba[2] = 0.05f;
+    // Unpowered R mark: dark grey with a little self-emission so the rune centre is
+    // readable in the dark-sky viewer, matching the lifted `rune_dark_plate` material.
+    rgba[0] = rgba[1] = rgba[2] = 0.34f;
     rgba[3] = 1.0f;
-    model_->mat_emission[material] = 0.0f;
+    model_->mat_emission[material] = 0.35f;
     return;
   }
   // Same team colours as armor/outpost; blend toward white to simulate saturated LED

@@ -1223,6 +1223,30 @@ void TestProjectileHit(aim::Engine& base) {
 }
 }  // namespace
 
+// Practice convenience: Engine::AimGimbalAt points the gimbal camera at a world point.
+void TestAimGimbalAt(aim::Engine& engine) {
+  engine.Rune()->Reset(engine.Data());
+  const auto center = engine.Rune()->Settings().center;
+  engine.AimGimbalAt(center);
+  for (int i = 0; i < 2000; ++i) engine.Step();
+  Forward(engine);
+  const auto state = engine.State();
+  Check(state.pitch > 0.30 && state.pitch < 0.55, "AimGimbalAt pitch out of expected range");
+  Check(std::abs(state.yaw) < 0.02, "AimGimbalAt yaw out of expected range");
+  const double qw = state.optical.quaternion[0], qx = state.optical.quaternion[1];
+  const double qy = state.optical.quaternion[2], qz = state.optical.quaternion[3];
+  // Optical +Z (forward) = third column of the quaternion rotation matrix.
+  const double fx = 2 * (qx * qz + qw * qy);
+  const double fy = 2 * (qy * qz - qw * qx);
+  const double fz = 1 - 2 * (qx * qx + qy * qy);
+  const double dx = center[0] - state.optical.position[0];
+  const double dy = center[1] - state.optical.position[1];
+  const double dz = center[2] - state.optical.position[2];
+  const double norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+  const double dot = (fx * dx + fy * dy + fz * dz) / norm;
+  Check(dot > std::cos(0.01), "AimGimbalAt camera axis did not converge on the rune centre");
+}
+
 int main(int argc, char** argv) {
   try {
     Check(argc == 2, "Pass fixture config YAML");
@@ -1257,6 +1281,7 @@ int main(int argc, char** argv) {
       TestDetectionRadiusConfig(engine);
       TestDeterminism(engine);
       TestProjectileHit(engine);
+      TestAimGimbalAt(engine);
     }
     {
       aim::Engine engine(config);

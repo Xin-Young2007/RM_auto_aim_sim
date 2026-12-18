@@ -120,12 +120,25 @@ ARMOR 和 OUTPOST 的混白控件分别位于各自目标组；CAMERA / LIGHT �
 
 `rune_*` 为第三个靶标模块（五臂 72°、靶心半径 0.7 m、默认符心 (-1,0,2.6)、中心高 2.6 m）。
 `sim.yaml` 默认开启大符（`rune_enabled: true`），`config_fields.def` 缺省 `false`（无 rune 配置的旧 YAML/夹具默认关闭）。
-几何为规则固定值，不是配置项；UI 面板位于 OUTPOST 与 CAMERA/LIGHT 之间。
+几何为规则固定值，不是配置项。**UI 位置（2026-12 跟进版）**：POWER RUNE 上移到右侧栏第 1 个 section、
+紧贴 AUTO AIM LAB 下方（ARMOR→2、OUTPOST→3、CAMERA/LIGHT→4、STATS→5、PERFORMANCE→6），启动即可见；
+面板共 17 项，其中 `Distance/Lateral/Height [m]` 三个位置滑条与 `Aim at rune` 按钮是 **UI 专用、无 YAML 字段**：
+- `Distance = center.x − base.x`（滑条 1.0–10.0）、`Lateral = center.y − base.y`（−6.0–6.0）、`Height = center.z`（0.3–4.5，绝对世界高度）。
+  滑条相对云台底座；拖动后 `center = 当前 base + (distance, lateral, height)`。用 WASD 移动底座不拖动符，
+  改 Center XYZ / 其它 rune 项 / Reset / viewer 重置时滑条按 `center − base` 重新同步。
+- `Aim at rune` 调 `Engine::AimGimbalAt(符心)`（实测 pitch **0.381327 rad = 21.85°**、yaw 0.0，约 0.1 s 收敛；相机在俯仰轴前上方，故小于枪口弹道估计 0.42）；MANUAL/AUTO 均可用，
+  AUTO 下会清空此前锁存的 ROS 角度命令（`CommandMailbox::ClearAngleCommands`），下一条新命令再接管。
+- 常显暗色机构材质随跟进版抬亮：`rune_dark` rgba 0.24/0.24/0.27 + emission 0.40（底座/骨架）、
+  `rune_dark_plate` 0.32/0.32/0.36 + emission 0.40（未点亮靶盘/R 底板）、R 未通电 0.34 + emission 0.35；
+  目的为暗天空 Gimbal 视角可读，emission 0.40 仍低于 HDR 灯条阈值 0.5，暗场相机未激活/失败保持 `bright=0, glow=0`。
+  亮场景/提高 Scene light 时机构会比原 POWER.glb 偏浅灰。
 
 | UI 名称 | YAML 参数 | 默认 | 范围 / 说明 |
 |---|---|---|---|
 | Enabled | `rune_enabled` | sim `true` / 字段 `false` | 启动开关；运行中可在面板实时切换（停放到场外/恢复）|
 | Center XYZ [m] | `rune_x/y/z` | -1 / 0 / 2.6 | 符心世界坐标；支架随符心移动、底座默认落地 |
+| Distance / Lateral / Height [m] | —（UI 相对量）| 4.0 / 0.0 / 2.6 | 相对云台底座的快捷位置：`center.x−base.x`、`center.y−base.y`、`center.z`；含 Height 降到 1.5–1.8 可在平视 Gimbal 视角看到符 |
+| Aim at rune | —（动作）| — | `Engine::AimGimbalAt(符心)`：云台对准符心（实测 pitch 0.381 rad/21.85°、yaw 0）；不改 rune 状态/开火；AUTO 下清空旧角度锁存命令 |
 | Heading [rad] | `rune_heading` | 0.0 | 符面绕世界 Z 朝向 [−π,π]；0 正对初始相机 |
 | Size | `rune_mode` | `big` | `small` 小符（匀速 π/3、五组单靶）/ `big` 大符（激活中正弦变速、五组双靶）；切换会重开一轮并恢复累计激活次数为启动值 |
 | Color | `rune_color` | `blue` | `red`/`blue` |

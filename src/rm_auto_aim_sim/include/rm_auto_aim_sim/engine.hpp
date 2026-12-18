@@ -21,6 +21,9 @@ class CommandMailbox {
   void SetPitch(double angle);
   void SetYaw(double angle);
   void ClearYaw();
+  // Drop latched AUTO pitch/yaw commands so an external aim (e.g. Aim at rune) is not
+  // overwritten by stale commands; the next fresh ROS command takes over again.
+  void ClearAngleCommands();
   void SetFire(bool enabled);
   // Target control (not gimbal): starts/restarts one rune activation. Works in any mode.
   void RequestRuneTrigger();
@@ -49,6 +52,9 @@ class Engine {
   void SetMode(ControlMode mode);
   void SetManualInput(const ManualInput& input) { manual_input_ = input; }
   void AddManualAngles(double pitch_delta, double yaw_delta);
+  // Practice convenience: point the gimbal camera at a world point (e.g. rune centre).
+  // Sets the ideal-servo targets; AUTO-mode ROS commands will override it when fresh.
+  void AimGimbalAt(const std::array<double, 3>& world_point);
   StateFrame State(const mjData* source = nullptr) const;
   std::vector<HitEvent> TakeHitEvents() { return pool_->TakeHitEvents(); }
   CommandMailbox& Mailbox() { return mailbox_; }

@@ -132,6 +132,11 @@ void CommandMailbox::ClearYaw() {
   yaw_valid_ = false;
 }
 
+void CommandMailbox::ClearAngleCommands() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  pitch_valid_ = yaw_valid_ = false;
+}
+
 void CommandMailbox::SetFire(bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (mode_ != ControlMode::kAuto) return;
@@ -271,6 +276,47 @@ void Engine::AddManualAngles(double pitch_delta, double yaw_delta) {
   target_pitch_ = std::clamp(target_pitch_ + pitch_delta, config_.pitch_min, config_.pitch_max);
   target_yaw_ = yaw_continuous_ ? std::remainder(target_yaw_ + yaw_delta, 2 * mjPI)
       : std::clamp(target_yaw_ + yaw_delta, config_.yaw_min, config_.yaw_max);
+}
+
+void Engine::AimGimbalAt(const std::array<double, 3>& world_point) {
+  for (double axis : world_point)
+    if (!std::isfinite(axis)) return;
+  const auto* base = data_->mocap_pos + 3 * mocap_id_;
+  // Fixed kinematic chain: base(mocap) -> yaw -> pitch -> camera_body -> camera.
+  // camera_body and the camera have no joints, so their local offsets in the pitch frame
+  // are simply the sum of the model body/camera positions. Positive pitch rotates about
+  // -Y (barrel/camera up), i.e. Ry(-pitch) applied to the pitch-frame offset.
+  const double* yaw_pos = model_->body_pos + 3 * yaw_id_;
+  const double* pitch_pos = model_->body_pos + 3 * pitch_id_;
+  const double* cam_body_pos = model_->body_pos + 3 * camera_body_id_;
+  const double* cam_pos = model_->cam_pos + 3 * camera_id_;
+  const double px = cam_body_pos[0] + cam_pos[0];
+  const double py = cam_body_pos[1] + cam_pos[1];
+  const double pz = cam_body_pos[2] + cam_pos[2];
+  double yaw = std::atan2(world_point[1] - base[1], world_point[0] - base[0]);
+  double pitch = 0.0;
+  for (int iteration = 0; iteration < 6; ++iteration) {
+    const double c = std::cos(pitch), s = std::sin(pitch);
+    const double lx = px * c - pz * s;
+    const double lz = px * s + pz * c;
+    const double ry = std::cos(yaw), sy = std::sin(yaw);
+    const double x = pitch_pos[0] + lx;
+    const double y = pitch_pos[1] + py;
+    const double cam_x = base[0] + yaw_pos[0] + ry * x - sy * y;
+    const double cam_y = base[1] + yaw_pos[1] + sy * x + ry * y;
+    const double cam_z = base[2] + yaw_pos[2] + pitch_pos[2] + lz;
+    const double dx = world_point[0] - cam_x;
+    const double dy = world_point[1] - cam_y;
+    const double dz = world_point[2] - cam_z;
+    yaw = std::atan2(dy, dx);
+    pitch = std::atan2(dz, std::hypot(dx, dy));
+  }
+  target_pitch_ = std::clamp(pitch, config_.pitch_min, config_.pitch_max);
+  target_yaw_ = yaw_continuous_ ? std::remainder(yaw, 2 * mjPI)
+                                : std::clamp(yaw, config_.yaw_min, config_.yaw_max);
+  // In AUTO mode stale latched commands would otherwise pull the targets back to the
+  // current pose; clear them so the aim sticks until the next fresh ROS command arrives.
+  mailbox_.ClearAngleCommands();
 }
 
 void Engine::SetYawContinuous(bool enabled) {

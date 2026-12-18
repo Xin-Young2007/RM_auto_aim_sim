@@ -199,10 +199,20 @@ POWER RUNE 面板底部 **Enabled** 切换（取消后整机停放到场外，�
 规则要点：2.5 s 主窗口、大符 1.0 s 第二靶窗口、200 ms 组间黑屏、20 s 全局窗口（安全网）；
 `ring = clamp(11−ceil(round(radial_mm)/15),1,10)`（环 1 最外 135–150 mm、环 10 中心 0–15 mm）；
 大符按平均环与命中臂数查表 5-22/5-23（攻击 150/200/300%、防御 25/50%、冷却无/2/3/5 倍、30–60 s、750 经验），
-小符 45 s / 防御 25% / 额外经验上限 1200。完整规则、灯效映射、ROS 接口、与规则图的差异和验证步骤见
+小符 45 s / 防御 25% / 额外经验上限 1200。**面板与 Gimbal 可见性（2026-12 跟进版）**：POWER RUNE 面板已上移到右侧栏第 1 个 section（AUTO AIM LAB 正下方；
+ARMOR→2、OUTPOST→3、CAMERA/LIGHT→4、STATS→5、PERFORMANCE→6），启动即可见；共 17 项，新增
+`Distance/Lateral/Height [m]` 三个相对云台底座的位置滑条（Height 可降到 1.5–1.8 让符进入平视画面）与
+`Aim at rune` 按钮（`Engine::AimGimbalAt`，约 0.1 s 把云台抬到实测 pitch **0.381327 rad = 21.85°**、yaw 0.0；MANUAL/AUTO 均可用，
+AUTO 下会清空旧的 ROS 角度锁存命令）。初版暗天空下机构材质 0.035/0.05 近乎纯黑，Gimbal 视角未激活/失败时不可见；
+现常显材质抬亮为 `rune_dark` 0.24/0.24/0.27 + emission 0.40（底座/骨架）、`rune_dark_plate` 0.32/0.32/0.36 +
+emission 0.40（未点亮靶盘/R 底板）、R 未通电 0.34 + emission 0.35。emission 0.40 低于 HDR 灯条阈值 0.5，
+暗场相机 `/image_raw` 未激活/失败仍 `bright=0, glow=0`；亮场景/提高 Scene light 时机身会偏浅灰。
+Gimbal 视角使用提示：切 Camera view 到 Gimbal 后点 **Aim at rune**（或手动抬头 22°、或降 Height）。
+
+完整规则、灯效映射、ROS 接口、与规则图的差异和验证步骤见
 `/home/twy/RM_Simulation/RUNE_GUIDE.md`，实现细节见 `RUNE_实现记录.md`。
 
 几何/模型：五臂 72°、靶心半径 0.70 m、中心高度 2.6 m、靶盘实测 Φ300 mm（名义 Φ308 / 有效检测 Φ300）、
 R 标识 Φ106、三圈环带 15–35/55–75/115–135 mm；67 个可切换材质、250,445 顶点 / 87,988 三角（8.4 MB OBJ）；
 模型编译 ≈0.06 s（热）/0.5 s（冷），渲染/物理无回归（见 `PERFORMANCE.md` 与 RUNE_GUIDE §9.2）。
-默认暗场相机下未激活/失败的能量机关几乎全黑（无发光），属高对比检测外观；看机构本体用 Orbit 视角。
+材质抬亮后：暗场相机下未激活/失败仍无发光（`bright=0, glow=0`），但机构/靶盘/R 暗灰可见（非黑像素 71.7k→363.3k）；viewer Gimbal 视角（抬头或 Aim at rune）机构清晰可读。

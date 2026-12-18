@@ -191,8 +191,10 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
    实际仅约 21 字符，读数每行需 ≤20 字符（超长会被截断）。
 8. **自由相机 azimuth**：205° 拍背面、25° 拍正面 3/4（`RunRuneRenderProbe` 宽视角用 25°）；viewer Orbit 用
    `azimuth = heading`。
-9. **黑场相机看不到暗色机构**：未激活/失败在默认暗场 Shader 相机里是全黑（无发光），属检测视角正常现象；
-   看结构用中性光宽视角或 viewer Orbit。
+9. **Gimbal 视角看不见符（已修）**：符心 2.6 m、云台 0.65 m、4 m 距离 → 平视时仰角 22°（半视场约 18°），必须抬头；
+   且初版常显材质 0.035 在暗天空下近乎纯黑。修复：材质抬亮（§7.1）+ `Aim at rune` + 可降 Height；
+   暗场相机未激活/失败仍零发光（`bright=0/glow=0`），并非“纯黑无像素”：抬亮后非黑像素 71.7k→363.3k、均值 1.78→11.91，
+   但都低于 140 亮度阈值。亮场景下机身偏浅灰。
 10. **ROS 多进程串扰**：默认 `ROS_DOMAIN_ID=0` 下多个仿真的 `/sim/rune_state`、`/sim/rune_hit`、`/sim/statistics`
     会混流（每个仿真的 `shot_id` 都从 1 开始，易误判“重号事件”）。所有 ROS 验收用独立 domain（脚本默认 93）。
 11. **自动连发 + 严格规则**：15 Hz 连发时第二发打在同一已命中臂上即 `wrong_blade` → Failed（规则如此）；
@@ -202,6 +204,40 @@ src/rm_auto_aim_sim/scenes/rune_mesh/*.obj    (14 个 OBJ，共 8.4 MB)
 13. **弹丸首接触统计**：`projectile_hit_lifetime: 2.0` 使已命中弹丸继续参与碰撞 2 s，但每发只产生一次 `HitEvent`
     （`slot.hit_time` 守卫）；不要据此误判重复命中。
 14. **黑屏期间命中臂灯效**：contract 初稿写“全灭”，实现改为“待打靶/进度灭、命中臂保留”；探针/测试/文档均已按最终语义。
+
+## 7.1 跟进版（2026-12-18 晚）：Gimbal 可见性、位置滑条与 Aim at rune
+
+用户反馈：Gimbal 视角里能量机关太黑/看不见；希望像四板/前哨站一样有红蓝、易调距离和大小符切换。
+诊断与改动（Lead 定稿、verify 独立复验）：
+
+1. **常显机构材质抬亮**（`scenes/rune.xml`）：
+   - `rune_dark`: rgba **0.24 0.24 0.27**、emission **0.40**、specular 0.3（底座/立柱/横梁/风车骨架）；
+   - 新增 `rune_dark_plate`: rgba **0.32 0.32 0.36**、emission **0.40**（未点亮靶盘 `rune_t*_target_disabled` + R 底板 `rune_r_padding`）；
+   - `RuneTarget::SetMaterial(!glow)`（R 未通电）：rgb **0.34**、emission **0.35**（原 0.05/0）。
+   - 原 0.035/0.05 无自发光，在暗天空 + Scene light 0.285 下近乎纯黑，Gimbal 视角未激活/失败完全不可见；
+     0.40 低于 HDR Shader 灯条阈值 0.5，所以暗场相机 `/image_raw` 的 `bright=0/glow=0` 断言不变
+     （实测未激活非黑像素 71,719→363,286、均值 1.78→11.91；激活 blue glow 97,764→103,941）。亮场景会略偏浅灰，属可读性取向。
+2. **`Engine::AimGimbalAt(world_point)` + `CommandMailbox::ClearAngleCommands()`**（`engine.hpp/.cpp`）：
+   固定运动链 `base(mocap)→yaw→pitch→camera_body→camera` 下迭代 6 次解 yaw/pitch（`camera_body+camera` 局部偏移和、
+   `Ry(−pitch)` 旋转），写入 `target_pitch_/target_yaw_`（受 pitch 限位与 yaw 连续/限位约束）；随后清空 mailbox 的
+   旧角度锁存（AUTO 下避免被过期 ROS 命令拉回，下一条新命令再接管）。`rune_tests.cpp` 增加 `TestAimGimbalAt`
+   （pitch∈(0.30,0.55)、|yaw|<0.02、光轴与符心夹角 <0.01 rad）。实测默认场景（`ros2 topic echo /gimbal/pitch`）：
+   **pitch 0 → 0.381327 rad (21.85°)**、yaw 0.0，约 0.1 s 收敛。该值是相机光轴对准符心的解析解（相机在俯仰轴前上方
+   0.14+0.04 m、高 0.08 m），**不是 0.42**——0.42 是枪口弹道粗略估计；ui-ros 与 Lead 独立测得同值。
+3. **UI 重排**（`viewer_hooks.cpp`）：section 顺序改为 0 AUTO AIM LAB、**1 POWER RUNE**、2 ARMOR、3 OUTPOST、
+   4 CAMERA/LIGHT、5 HIT STATISTICS、6 PERFORMANCE（常量 `kControlSection…kPerformanceSection`，item 常量同步重编）；
+   POWER RUNE 17 项：Center XYZ、Distance/Lateral/Height、Heading、Size、Color、Direction、Restart run、Reset rune、
+   **Aim at rune**、LED white mix、Auto start、Strict rules、State、Geometry、Enabled。
+   位置滑条基准 = 云台底座：`Distance=center.x−base.x`(1–10)、`Lateral=center.y−base.y`(−6..6)、`Height=center.z`(0.3–4.5)；
+   拖滑条 → `center = 当前 base + (d,l,h)`；改 Center XYZ/其它项/Reset/viewer 重置后 `SyncRunePositionFromCenter`
+   按 `center−base` 回写；WASD 移动底座不拖动符。Aim 按钮调用 `AimGimbalAt(Settings().center)`，不改 rune 状态/模式/开火。
+4. **复验**：ctest 6/6；`run_rune_render_test.py` 24 状态断言全过（暗场 `bright=0/glow=0` 保持、未激活/失败非黑像素大增）；
+   `run_render_test.py`（全部既有探针 + rune 段）通过；viewer Gimbal/Orbit 截图（rune_28–39）；XTest 实测
+   Aim at rune（MANUAL：pitch 0→0.381327 rad、yaw 0，画面 Pitch 0.381；AUTO 由 Lead 测试：先发旧 `/gimbal/target_pitch`
+   再点 Aim 仍收敛，新命令可接管）、
+   Color Red/Blue、Size Small/Big、Height 滑条降到 ~1.7 平视可见、Center XYZ↔滑条同步、Reset/Restart/Enabled。
+5. **局限**：Aim 只对准符心（不预测旋转/弹道）；AUTO 下点 Aim 会清掉旧的角度锁存命令；滑条是相对底座量，
+   底座移动后需一次 rune 编辑/Reset 才刷新显示；抬亮材质在亮场景偏浅灰。
 
 ## 8. 已知简化与后续可做
 
